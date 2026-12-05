@@ -1458,3 +1458,17 @@ textarea.filter-select {
   outline: 2px solid var(--accent-ink);
   outline-offset: -4px;
 }
+
+/* ── Touch: no focus zoom on search fields ───────────────────── */
+/* iOS Safari zooms the page when a focused field's text is under 16px, and
+   never zooms back out. Type-qualified so it outranks each field's own size
+   whatever order the sheets load in. */
+@media (pointer: coarse) {
+  input.nav-search-input,
+  input.filter-search,
+  input.list-search-input,
+  input.searchable-dropdown-input,
+  input.taste-search-input {
+    font-size: 16px;
+  }
+}
