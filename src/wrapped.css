@@ -2,6 +2,9 @@
    banner + profile entry-point styles live in wrapped-banner.css. */
 
 .wrapped-page {
+  /* An explicit width: with auto side margins a column-flex child sizes to its
+     content, so one wide slide used to stretch the whole page past the phone. */
+  width: 100%;
   max-width: 880px;
   margin: 0 auto;
   /* No nav-height reservation any more — the shell's top bar is in normal
@@ -539,3 +542,72 @@
 
 .wrapped-admin-row button:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); }
 
+
+/* ── Phones: keep every slide inside the screen width, and as short as we can ── */
+
+@media (max-width: 640px) {
+  .wrapped-page { padding: 18px 12px 40px; }
+  .wrapped-header { gap: 10px; margin-bottom: 14px; }
+  .wrapped-header h1 { font-size: 1.35rem; }
+  /* One swipeable row of years instead of a wrapping block */
+  .wrapped-year-pills { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+  .wrapped-year-pill { flex-shrink: 0; }
+
+  .wrapped-stage { padding: 14px 14px 12px; }
+  .wrapped-progress { gap: 3px; margin-bottom: 14px; }
+  .wrapped-slide-head h2 { font-size: 1.05rem; }
+  .wrapped-slide { padding: 6px 0 14px; }
+  .wrapped-nav-btn { padding: 8px 16px; }
+
+  .wrapped-hero-number { font-size: clamp(2.8rem, 15vw, 3.6rem); }
+  .wrapped-hero-number.genre { font-size: clamp(1.9rem, 10vw, 2.6rem); overflow-wrap: anywhere; }
+  .wrapped-hero-label { margin: 4px 0 14px; font-size: 0.95rem; }
+
+  /* Stat cards two to a row; an odd last card takes the full row */
+  .wrapped-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .wrapped-stat-card { padding: 12px 8px; }
+  .wrapped-stat-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .wrapped-stat-value { font-size: 1.35rem; }
+
+  .wrapped-duo { gap: 10px; }
+  .wrapped-big-fact { min-width: 0; flex-basis: 100%; padding: 16px 14px; }
+  .wrapped-big-fact-value { font-size: 2.4rem; }
+
+  .wrapped-feature-poster { width: 112px; border-radius: 10px; }
+  .wrapped-feature-info { width: 100%; }
+  .wrapped-feature-title { font-size: 1.3rem; }
+  .wrapped-feature-big { font-size: 2.8rem; }
+  .wrapped-feature .wrapped-list { align-self: stretch; text-align: left; margin-top: 8px; gap: 6px; }
+
+  .wrapped-bar-row { gap: 10px; }
+  .wrapped-bar-label { width: 84px; font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wrapped-bar-value { width: 34px; }
+
+  .wrapped-months { gap: 3px; height: 160px; padding: 0; }
+  .wrapped-month-label { font-size: 0.56rem; }
+
+  .wrapped-decade-dist { width: 100%; justify-content: center; gap: 4px; }
+  .wrapped-decade-col { flex: 0 1 40px; width: auto; min-width: 0; }
+
+  .wrapped-buddy-avatars.big { gap: 12px; }
+
+  .wrapped-personality-blurb { font-size: 0.93rem; line-height: 1.5; }
+  .wrapped-trait-chips { gap: 8px; }
+  .wrapped-trait-chip { padding: 8px 12px; font-size: 0.85rem; }
+
+  /* Review rows: label on its own line, title + rating under it */
+  .wrapped-review-row { flex-wrap: wrap; row-gap: 2px; padding: 8px 12px; }
+  .wrapped-review-label { width: auto; flex-basis: 100%; }
+
+  /* Leaderboard rows: hours and plays stack in one right-hand column */
+  .wrapped-leader-row {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    column-gap: 10px;
+    padding: 8px 12px;
+  }
+  .wrapped-leader-row > :nth-child(-n+3) { grid-row: 1 / span 2; align-self: center; }
+  .wrapped-leader-rank { width: 20px; }
+  .wrapped-leader-hours { grid-column: 4; text-align: right; }
+  .wrapped-leader-plays { grid-column: 4; width: auto; font-size: 0.72rem; }
+}
