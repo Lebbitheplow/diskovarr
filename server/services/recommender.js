@@ -7,13 +7,15 @@ const C = require('./recommend/constants');
 const affinity = require('./recommend/affinity');
 const tasteProfile = require('./recommend/tasteProfile');
 const libraryAccess = require('./libraryAccess');
+const historyIdentity = require('./historyIdentity');
 
 // "Related items" from whichever server owns the seed. Plex rating keys are
 // numeric (/library/metadata/<key>/related); Jellyfin items are GUIDs and go
 // through /Items/<id>/Similar. Both return the same hub shape. Never hands a
 // non-numeric key to Plex.
 async function getRelatedForItem(item) {
-  if (!item?.ratingKey) return [];
+  // An archived (removed) title has no server item to ask about.
+  if (!item?.ratingKey || item.archived) return [];
   const key = String(item.ratingKey);
   const source = item.source || (/^\d+$/.test(key) ? 'plex' : 'jellyfin');
   try {
@@ -186,6 +188,22 @@ async function buildPreferenceProfile(userId, libraryMap) {
     reviewRatings.set(`${r.media_type === 'tv' ? 'tv' : 'movie'}:${r.tmdb_id}`, r.rating);
   }
 
+  // The item a history entry's taste signal comes from. Titles since removed
+  // from the library (or re-added under a new key) resolve through the
+  // archive, so everything the user watched keeps informing the profile.
+  // Profile only: a resolved item is never a recommendation candidate.
+  const historyItemCache = new Map();
+  const historyItem = (ratingKey) => {
+    const hit = libraryMap.get(ratingKey);
+    if (hit) return hit;
+    if (!historyItemCache.has(ratingKey)) {
+      const ent = historyIdentity.resolveEntity(ratingKey);
+      // A live item outside this user's library map stays out.
+      historyItemCache.set(ratingKey, !ent ? null : ent.live ? (libraryMap.get(ent.ratingKey) || null) : ent.item);
+    }
+    return historyItemCache.get(ratingKey);
+  };
+
   // Count how many times each item was watched (re-watch detection)
   const watchCounts = new Map();
   for (const e of history) watchCounts.set(e.rating_key, (watchCounts.get(e.rating_key) || 0) + 1);
@@ -236,11 +254,17 @@ async function buildPreferenceProfile(userId, libraryMap) {
   // Pre-fetch TMDB keywords for top 60 watched items (all cached after first run)
   const seenForKeywords = new Set();
   const keywordFetchList = [];
+  const fetchedItemKeys = new Set();
+  const keywordAliases = []; // [history key, item key] for re-keyed titles
   for (const entry of byRecency) {
     if (seenForKeywords.has(entry.rating_key)) continue;
     seenForKeywords.add(entry.rating_key);
-    const item = libraryMap.get(entry.rating_key);
-    if (item?.tmdbId) keywordFetchList.push(item);
+    const item = historyItem(entry.rating_key);
+    if (!item?.tmdbId) continue;
+    if (String(item.ratingKey) !== String(entry.rating_key)) keywordAliases.push([entry.rating_key, item.ratingKey]);
+    if (fetchedItemKeys.has(item.ratingKey)) continue;
+    fetchedItemKeys.add(item.ratingKey);
+    keywordFetchList.push(item);
     if (keywordFetchList.length >= 60) break;
   }
   const keywordMap    = new Map(); // ratingKey -> string[]
@@ -254,6 +278,10 @@ async function buildPreferenceProfile(userId, libraryMap) {
     if (details.keywordIds?.length) keywordIdMap.set(item.ratingKey, details.keywordIds);
     if (details.collection) collectionMap.set(item.ratingKey, details.collection);
   }));
+  // History rows of a re-keyed title read these maps by their own key.
+  for (const [histKey, itemKey] of keywordAliases) {
+    for (const m of [keywordMap, keywordIdMap, collectionMap]) if (m.has(itemKey)) m.set(histKey, m.get(itemKey));
+  }
 
   // Fetch TMDB recommendations + similar for top 20 watched items.
   // Seeds are ranked by recency × star-rating so a loved film outranks a recent-but-meh one.
@@ -485,7 +513,7 @@ async function buildPreferenceProfile(userId, libraryMap) {
   ]);
 
  for (const entry of history) {
-    const item = libraryMap.get(entry.rating_key);
+    const item = historyItem(entry.rating_key);
     if (!item) continue;
 
     // --- Multipliers ---

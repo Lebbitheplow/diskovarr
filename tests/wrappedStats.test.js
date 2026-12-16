@@ -272,8 +272,8 @@ describe('Wrapped totals from a Jellyfin user across repeated syncs', () => {
       const params = new URLSearchParams(qs)
       if (pathname === '/user_usage_stats/submit_custom_query') {
         return { colums: ['DateCreated', 'ItemId', 'PlayDuration', 'UserId', 'ItemType', 'ItemName'], results: [
-          [local(T), 'w-mv', '3000', 'wrap-1', 'Movie', 'Collateral'],          // 83%: qualifies on time
-          [local(T + 7200), 'w-mv', '3600', 'wrap-1', 'Movie', 'Collateral'],   // same-day rewatch
+          [local(T), 'w-mv', '3300', 'wrap-1', 'Movie', 'Collateral'],          // 92%: finished
+          [local(T + 7200), 'w-mv', '3600', 'wrap-1', 'Movie', 'Collateral'],   // same-day rewatch (an unfinished first play would group with it)
         ] }
       }
       const key = `${params.get('Filters')}:${params.get('IncludeItemTypes')}`
@@ -294,7 +294,7 @@ describe('Wrapped totals from a Jellyfin user across repeated syncs', () => {
     }
     // Two plugin plays of the movie (the websocket copy and the stand-in drop
     // out) plus the episode's stand-in.
-    expect(totals[0]).toMatchObject({ plays: 3, seconds: 3000 + 3600 + 1800 })
+    expect(totals[0]).toMatchObject({ plays: 3, seconds: 3300 + 3600 + 1800 })
     expect(totals[1]).toEqual(totals[0])
     expect(totals[2]).toEqual(totals[0])
   })

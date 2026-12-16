@@ -219,16 +219,21 @@ export default function WatchHistory() {
           }}
         />
       </div>
-      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px', display: 'block' }}>
-        {Math.round(it.percentComplete || 0)}%{fmtDuration(it.duration) ? ` · ${fmtDuration(it.duration)}` : ''}
+      <span
+        style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px', display: 'block' }}
+        title={it.percentComplete == null ? t('Completion unknown: the title is no longer in the library') : undefined}
+      >
+        {/* null = unknown completion (no runtime for a removed title), not 0% */}
+        {it.percentComplete == null ? '—' : `${Math.round(it.percentComplete)}%`}{fmtDuration(it.duration) ? ` · ${fmtDuration(it.duration)}` : ''}
       </span>
     </td>
   )
 
-  // Mirror of the backend eligibility rule: movies need >10% watched (or a
-  // completed play) to review; shows qualify with any episode in history.
-  const canReview = (it) => !!it.review || it.mediaType !== 'movie'
-    || it.watchedStatus === 'complete' || (it.percentComplete || 0) > 10
+  // The server judges eligibility per title from the user's whole history
+  // (movies: a completed play or >10% watched; shows: any episode), so a short
+  // fragment of a finished title stays reviewable. A reviewable title it
+  // couldn't identify opens the modal to be matched on TMDB.
+  const canReview = (it) => !!it.review || !!it.canReview
 
   // Combined Review/Action cell: a single button that writes, or edits/views an
   // existing review (showing its rating).

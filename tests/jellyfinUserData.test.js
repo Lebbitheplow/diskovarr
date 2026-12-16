@@ -165,27 +165,45 @@ describe('per-play history (Playback Reporting)', () => {
   const movie = { Id: 'm-1', Name: 'Heat', RunTimeTicks: 100 * 10_000_000, UserData: { Played: true, LastPlayedDate: '2026-05-01T20:00:00Z' } }
   const episode = { Id: 'e-1', Name: 'Pilot', SeriesId: 's-1', RunTimeTicks: 100 * 10_000_000, UserData: { Played: true, LastPlayedDate: '2026-05-02T20:00:00Z' } }
 
-  it('emits every plugin play as its own row, plus a snapshot stand-in per listed item', () => {
+  it('groups plugin plays into viewings, plus a snapshot stand-in per listed item', () => {
     const plays = [
-      { itemId: 'm-1', ts: 1000, duration: 50 },
-      { itemId: 'm-1', ts: 2000, duration: 100 },
-      { itemId: 'm-1', ts: 2000, duration: 100 }, // same-second duplicate collapses
+      { itemId: 'm-1', ts: 1000, duration: 0 }, // the plugin's orphaned 0 s row from a re-sent PlaybackStart
+      { itemId: 'm-1', ts: 1010, duration: 60 * 60 }, // 60% of a 100-minute movie
+      { itemId: 'm-1', ts: 1010, duration: 60 * 60 }, // same-second duplicate collapses
+      { itemId: 'm-1', ts: 90_000, duration: 45 * 60 }, // resumed next day: same viewing
+      { itemId: 'm-1', ts: 200_000, duration: 100 * 60 }, // finished before: a rewatch
+      { itemId: 'm-1', ts: 400_000, duration: 90 }, // under the minimum
       { itemId: 'gone', ts: 3000, duration: 1200, itemType: 'Episode', itemName: 'Lost - s02e05 - The Hatch' },
-      { itemId: 'looked-up', ts: 4000, duration: 60 },
+      { itemId: 'looked-up', ts: 4000, duration: 600 },
     ]
-    const itemsById = new Map([['looked-up', { Id: 'looked-up', Type: 'Movie', Name: 'Found', RunTimeTicks: 120 * 10_000_000 }]])
-    const rows = userData.historyRowsOf('jf-guid', 'u', 'n', null, [movie], [episode], plays, itemsById)
-    expect(rows.map(r => [r.historyId, r.origin, r.duration, r.percentComplete, r.watchedStatus])).toEqual([
-      ['jf:jf-guid:m-1:1000', 'plugin', 50, 50, 'incomplete'],
-      ['jf:jf-guid:m-1:2000', 'plugin', 100, 100, 'complete'],
-      ['jf:jf-guid:gone:3000', 'plugin', 1200, 0, 'incomplete'],
-      ['jf:jf-guid:looked-up:4000', 'plugin', 60, 50, 'incomplete'],
-      [`jf:jf-guid:m-1:${Math.floor(Date.parse('2026-05-01T20:00:00Z') / 1000)}`, 'snapshot', 100, 100, 'complete'],
-      [`jf:jf-guid:e-1:${Math.floor(Date.parse('2026-05-02T20:00:00Z') / 1000)}`, 'snapshot', 100, 100, 'complete'],
+    const long = { ...movie, RunTimeTicks: 100 * 60 * 10_000_000 }
+    const itemsById = new Map([['looked-up', { Id: 'looked-up', Type: 'Movie', Name: 'Found', RunTimeTicks: 1200 * 10_000_000 }]])
+    const rows = userData.historyRowsOf('jf-guid', 'u', 'n', null, [long], [episode], plays, itemsById)
+    expect(rows.map(r => [r.historyId, r.origin, r.watchedAt, r.duration, r.percentComplete, r.watchedStatus])).toEqual([
+      ['jf:jf-guid:m-1:1010', 'plugin', 90_000, 105 * 60, 100, 'complete'],
+      ['jf:jf-guid:gone:3000', 'plugin', 3000, 1200, null, null],
+      ['jf:jf-guid:looked-up:4000', 'plugin', 4000, 600, 50, 'incomplete'],
+      ['jf:jf-guid:m-1:200000', 'plugin', 200_000, 100 * 60, 100, 'complete'],
+      [`jf:jf-guid:m-1:${Math.floor(Date.parse('2026-05-01T20:00:00Z') / 1000)}`, 'snapshot', Math.floor(Date.parse('2026-05-01T20:00:00Z') / 1000), 100 * 60, 100, 'complete'],
+      [`jf:jf-guid:e-1:${Math.floor(Date.parse('2026-05-02T20:00:00Z') / 1000)}`, 'snapshot', Math.floor(Date.parse('2026-05-02T20:00:00Z') / 1000), 100, 100, 'complete'],
     ])
-    // A removed title keeps what the plugin recorded about it.
-    expect(rows[2]).toMatchObject({ mediaType: 'episode', title: 'The Hatch', parentTitle: 'Lost', seasonNumber: 2, episodeNumber: 5 })
-    expect(rows[3]).toMatchObject({ mediaType: 'movie', title: 'Found' })
+    expect(rows[0].spanStart).toBe(1010)
+    // A removed title keeps what the plugin recorded about it; its completion is unknown, not 0%.
+    expect(rows[1]).toMatchObject({ mediaType: 'episode', title: 'The Hatch', parentTitle: 'Lost', seasonNumber: 2, episodeNumber: 5, runtime: null })
+    expect(rows[2]).toMatchObject({ mediaType: 'movie', title: 'Found', runtime: 1200 })
+  })
+
+  it('groupPlays keeps concurrent devices apart and joins unknown-runtime plays only within a day', () => {
+    const g = userData.groupPlays([
+      { itemId: 'a', ts: 1, duration: 3000 },
+      { itemId: 'a', ts: 600, duration: 3000 }, // a second device, overlapping
+      { itemId: 'x', ts: 1, duration: 600 },
+      { itemId: 'x', ts: 600 + 23 * 3600, duration: 600 }, // within a day: joins
+      { itemId: 'x', ts: 10 * 86400, duration: 600 }, // much later: new viewing
+    ], (id) => (id === 'a' ? 6000 : 0))
+    expect(g.map(v => [v.itemId, v.firstTs, v.duration])).toEqual([
+      ['a', 1, 3000], ['x', 1, 1200], ['a', 600, 3000], ['x', 10 * 86400, 600],
+    ])
   })
 
   it('probes the plugin once and caches the answer; maps its column/row payload', async () => {
@@ -193,18 +211,22 @@ describe('per-play history (Playback Reporting)', () => {
     mockFetch((pathname) => {
       if (pathname !== '/user_usage_stats/submit_custom_query') return undefined
       probes++
-      return { colums: ['DateCreated', 'ItemId', 'PlayDuration', 'UserId', 'ItemType', 'ItemName'], results: [
-        ['2026-05-01 20:00:00', 'm-1', '1800', 'guid', 'Movie', 'Heat'],
-        ['bad-date', 'm-2', '10', 'guid', 'Movie', 'Other'],
+      return { colums: ['DateCreated', 'Ts', 'ItemId', 'PlayDuration', 'UserId', 'ItemType', 'ItemName'], results: [
+        // Ts is the host-side UTC conversion of the local DateCreated: it wins.
+        ['2026-05-01 20:00:00', '1777665600', 'm-1', '1800', 'guid', 'Movie', 'Heat'],
+        // Without it (an empty cell), DateCreated is parsed as before.
+        ['2026-05-02 20:00:00', '', 'm-3', '1800', 'guid', 'Movie', 'Third'],
+        ['bad-date', '', 'm-2', '10', 'guid', 'Movie', 'Other'],
       ] }
     })
     expect(await userData.probePlaybackReporting(true)).toBe(true)
     expect(await userData.probePlaybackReporting()).toBe(true)
     expect(probes).toBe(1)
     const plays = await userData.getPlaybackReportingPlays('guid')
-    expect(plays).toEqual([{
-      itemId: 'm-1', ts: Math.floor(Date.parse('2026-05-01 20:00:00') / 1000), duration: 1800, itemType: 'Movie', itemName: 'Heat',
-    }])
+    expect(plays).toEqual([
+      { itemId: 'm-1', ts: 1777665600, duration: 1800, itemType: 'Movie', itemName: 'Heat' },
+      { itemId: 'm-3', ts: Math.floor(Date.parse('2026-05-02 20:00:00') / 1000), duration: 1800, itemType: 'Movie', itemName: 'Third' },
+    ])
 
     mockFetch(() => { throw new Error('Jellyfin API error 404') })
     expect(await userData.probePlaybackReporting(true)).toBe(false)
@@ -232,7 +254,7 @@ function userLibrary(jfGuid, lists, { failFrom = null, plugin = null, items = {}
   return mockFetch((pathname, params) => {
     if (pathname === '/user_usage_stats/submit_custom_query') {
       if (!plugin) throw new Error('Jellyfin API error 404')
-      return { colums: ['DateCreated', 'ItemId', 'PlayDuration', 'UserId', 'ItemType', 'ItemName'], results: plugin }
+      return { colums: ['DateCreated', 'Ts', 'ItemId', 'PlayDuration', 'UserId', 'ItemType', 'ItemName'], results: plugin.map(r => [r[0], '', ...r.slice(1)]) }
     }
     if (pathname === '/Items') {
       return { Items: (params.get('Ids') || '').split(',').map(id => items[id]).filter(Boolean) }
@@ -357,7 +379,7 @@ describe('in-progress items and real plays in the watched list', () => {
     const calls = userLibrary('plg-1', {}, { plugin, items })
     await sync('plg-1')
     expect(historyOf('jf_plg-1')).toMatchObject([
-      { rating_key: 'removed', origin: 'plugin', title: 'Gone Girl', duration: 2400, percent_complete: 0 },
+      { rating_key: 'removed', origin: 'plugin', title: 'Gone Girl', duration: 2400, percent_complete: null, watched_status: null },
       { rating_key: 'rewatching', origin: 'plugin', title: 'Heat', duration: 600, percent_complete: 50 },
     ])
     expect(calls.filter(c => c.path.startsWith('/Items?')).length).toBe(1)
@@ -378,8 +400,8 @@ describe('history provenance', () => {
   beforeEach(() => { db.prepare("DELETE FROM watch_history WHERE user_id = 'jf_prov'").run() })
 
   it('keeps same-day rewatches and simultaneous devices as separate plays', () => {
-    userData.replaceJellyfinHistoryRow(session('tv', T, 3000))
-    userData.replaceJellyfinHistoryRow(session('tv', T + 7200, 3000)) // two hours later
+    userData.replaceJellyfinHistoryRow(session('tv', T, 3200))
+    userData.replaceJellyfinHistoryRow(session('tv', T + 7200, 3200)) // finished, then two hours later again
     userData.replaceJellyfinHistoryRow(session('phone', T + 60, 2900)) // another device, same time
     expect(historyOf('jf_prov').map(r => r.history_id)).toEqual([
       `jfs:prov:mv:tv:${T}`, `jfs:prov:mv:phone:${T + 60}`, `jfs:prov:mv:tv:${T + 7200}`,
@@ -468,5 +490,47 @@ describe('syncAllUsers concurrency', () => {
       client.getUsers = realGetUsers
       libraryAccess.syncJellyfinPolicies = realPolicies
     }
+  })
+})
+
+describe('plugin viewings reconcile with stored history', () => {
+  const T = 1_762_000_000
+  const item = { Id: 'hp', Type: 'Movie', Name: 'Deathly Hallows', RunTimeTicks: 8760 * 10_000_000 }
+  const row = (ts, duration) => [pluginDate(ts), 'hp', String(duration), 'rec', 'Movie', 'Deathly Hallows']
+
+  it('replaces separately stored plays with the grouped viewing, and keeps rows older than the plugin data', async () => {
+    db.seedJellyfinUser('jf_rec', 'rec', null)
+    // What earlier versions stored: one row per plugin play, plus an old play
+    // the plugin has since purged (its retention setting).
+    db.upsertWatchHistoryBatch([
+      { historyId: `jf:rec:hp:${T}`, userId: 'jf_rec', ratingKey: 'hp', mediaType: 'movie', title: 'x', watchedAt: T, duration: 0, source: 'jellyfin', origin: 'plugin' },
+      { historyId: `jf:rec:hp:${T + 20}`, userId: 'jf_rec', ratingKey: 'hp', mediaType: 'movie', title: 'x', watchedAt: T + 20, duration: 4000, source: 'jellyfin', origin: 'plugin' },
+      { historyId: `jf:rec:hp:${T + 30 * 3600}`, userId: 'jf_rec', ratingKey: 'hp', mediaType: 'movie', title: 'x', watchedAt: T + 30 * 3600, duration: 4000, source: 'jellyfin', origin: 'plugin' },
+      { historyId: `jf:rec:hp:${T - 90 * 86400}`, userId: 'jf_rec', ratingKey: 'hp', mediaType: 'movie', title: 'x', watchedAt: T - 90 * 86400, duration: 8000, source: 'jellyfin', origin: 'plugin' },
+      // A play stored with a time-zone-shifted id (before the UTC fix).
+      { historyId: `jf:rec:hp:${T + 20 - 7200}`, userId: 'jf_rec', ratingKey: 'hp', mediaType: 'movie', title: 'x', watchedAt: T + 20 - 7200, duration: 4000, source: 'jellyfin', origin: 'plugin' },
+    ])
+    userLibrary('rec', { 'IsPlayed:Movie': [{ ...item, UserData: { Played: true, LastPlayedDate: iso(T + 30 * 3600 + 4000) } }] },
+      { plugin: [row(T, 0), row(T + 20, 4000), row(T + 30 * 3600, 4000)] })
+    await sync('rec')
+    expect(historyOf('jf_rec').map(r => [r.history_id, r.duration, r.percent_complete])).toEqual([
+      [`jf:rec:hp:${T - 90 * 86400}`, 8000, 0],
+      [`jf:rec:hp:${T + 20}`, 8000, 91],
+    ])
+    // Idempotent.
+    await sync('rec')
+    expect(historyOf('jf_rec')).toHaveLength(2)
+  })
+
+  it('drops the websocket copy of any play inside a grouped viewing', async () => {
+    db.seedJellyfinUser('jf_rec2', 'rec2', null)
+    userData.replaceJellyfinHistoryRow(userData.historyRowFor('rec2', 'jf_rec2', 'u', null, item,
+      { ts: T + 5, duration: 3900, origin: 'session', historyId: `jfs:rec2:hp:tv:${T + 5}` }))
+    userLibrary('rec2', {}, { plugin: [
+      [pluginDate(T), 'hp', '4000', 'rec2', 'Movie', 'Deathly Hallows'],
+      [pluginDate(T + 20 * 3600), 'hp', '4000', 'rec2', 'Movie', 'Deathly Hallows'],
+    ], items: { hp: item } })
+    await sync('rec2')
+    expect(historyOf('jf_rec2').map(r => [r.history_id, r.origin])).toEqual([[`jf:rec2:hp:${T}`, 'plugin']])
   })
 })

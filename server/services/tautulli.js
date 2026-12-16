@@ -56,6 +56,7 @@ async function getWatchedMovieKeys(userId) {
       user_id: String(userId),
       length: 10000,
       media_type: 'movie',
+      grouping: 1,
     });
     const rows = data.data || [];
     const keys = new Set();
@@ -83,6 +84,7 @@ async function getWatchedShowKeys(userId) {
       user_id: String(userId),
       length: 20000,
       media_type: 'episode',
+      grouping: 1,
     });
     const rows = data.data || [];
     const keys = new Set();
@@ -113,6 +115,7 @@ async function getFullHistory(userId) {
         media_type: 'movie',
         order_column: 'date',
         order_dir: 'desc',
+        grouping: 1,
       }),
       tautulliGet('get_history', {
         user_id: String(userId),
@@ -120,6 +123,7 @@ async function getFullHistory(userId) {
         media_type: 'episode',
         order_column: 'date',
         order_dir: 'desc',
+        grouping: 1,
       }),
     ]);
 
@@ -273,9 +277,12 @@ async function getPopularItems() {
 // ── Watch History (cached in DB, served from there) ─────────────────────────────
 
 // Map a raw Tautulli get_history row to our normalized (camelCase) shape.
+// History is read grouped (a resumed viewing is one row), and a grouped row's
+// `id` is its newest session, so it changes on every resume. The group's
+// reference_id (its first session) is the stable key.
 function mapTautulliHistoryRow(r) {
   return {
-    historyId: r.id,
+    historyId: r.reference_id ?? r.id,
     ratingKey: r.rating_key != null ? String(r.rating_key) : null,
     grandparentRatingKey: r.grandparent_rating_key ? String(r.grandparent_rating_key) : null,
     parentRatingKey: r.parent_rating_key ? String(r.parent_rating_key) : null,
@@ -307,8 +314,35 @@ function mapTautulliHistoryRow(r) {
  * every request. Upserts are keyed by Tautulli's history id, so new plays are
  * added and in-progress rows are refreshed without duplicating anything.
  */
+// Session ids a grouped row absorbed. Each was cached as its own row while it
+// was the group's newest session (or before grouping keyed on reference_id);
+// those rows are stale partial copies of the group.
+function supersededHistoryIds(rawRows) {
+  const ids = new Set();
+  for (const r of rawRows) {
+    const keep = String(r.reference_id ?? r.id);
+    for (const id of String(r.group_ids || '').split(',')) {
+      const v = id.trim();
+      if (v && v !== keep) ids.add(v);
+    }
+    if (r.id != null && String(r.id) !== keep) ids.add(String(r.id));
+  }
+  return [...ids];
+}
+
+// Store one batch of raw rows and drop the stale copies they supersede.
+function storeHistoryRows(rawRows) {
+  const count = db.upsertWatchHistoryBatch(rawRows.map(mapTautulliHistoryRow));
+  const stale = supersededHistoryIds(rawRows);
+  if (stale.length) {
+    const del = db.prepare("DELETE FROM watch_history WHERE source = 'plex' AND history_id = ?");
+    db.withTransaction(() => { for (const id of stale) del.run(id); });
+  }
+  return count;
+}
+
 async function syncWatchHistory({ length = 10000 } = {}) {
-  const rows = [];
+  const raw = [];
   for (const type of ['movie', 'episode']) {
     try {
       const data = await tautulliGet('get_history', {
@@ -316,13 +350,14 @@ async function syncWatchHistory({ length = 10000 } = {}) {
         media_type: type,
         order_column: 'date',
         order_dir: 'desc',
+        grouping: 1,
       });
-      for (const r of (data.data || [])) rows.push(mapTautulliHistoryRow(r));
+      raw.push(...(data.data || []));
     } catch (err) {
       console.warn(`syncWatchHistory (${type}) error:`, err.message);
     }
   }
-  const count = db.upsertWatchHistoryBatch(rows);
+  const count = storeHistoryRows(raw);
   db.setSyncTime('watch_history');
   return count;
 }
@@ -333,8 +368,10 @@ async function syncWatchHistory({ length = 10000 } = {}) {
  * installs so Wrapped has full past years; idempotent thanks to the history_id
  * primary key. Returns the number of rows upserted.
  */
+let lastFullSyncComplete = false;
 async function syncFullWatchHistory({ pageSize = 1000 } = {}) {
   let total = 0;
+  let complete = true;
   for (const type of ['movie', 'episode']) {
     let start = 0;
     for (;;) {
@@ -346,18 +383,21 @@ async function syncFullWatchHistory({ pageSize = 1000 } = {}) {
           media_type: type,
           order_column: 'date',
           order_dir: 'desc',
+          grouping: 1,
         });
         page = data.data || [];
       } catch (err) {
         console.warn(`syncFullWatchHistory (${type}, start=${start}) error:`, err.message);
+        complete = false;
         break;
       }
       if (!page.length) break;
-      total += db.upsertWatchHistoryBatch(page.map(mapTautulliHistoryRow));
+      total += storeHistoryRows(page);
       if (page.length < pageSize) break;
       start += pageSize;
     }
   }
+  lastFullSyncComplete = complete;
   db.setSyncTime('watch_history');
   return total;
 }
@@ -416,4 +456,16 @@ function hasWatchHistoryData() {
   return (db.getWatchHistoryCount() || 0) > 0;
 }
 
-module.exports = { getWatchedMovieKeys, getWatchedShowKeys, getFullHistory, getViewStats, getPopularItems, syncWatchHistory, syncFullWatchHistory, getGlobalViewStats, hasWatchHistoryData };
+// One-time pass after the switch to reference_id keys: re-read all of
+// Tautulli's history so stale group copies older than the rolling sync window
+// are dropped too (and history the window never reached is filled in).
+const GROUPED_BACKFILL_FLAG = 'tautulli_history_grouped_v1';
+async function ensureGroupedHistoryBackfill() {
+  if (db.getSetting(GROUPED_BACKFILL_FLAG) === '1') return 0;
+  if (!getTautulliUrl() || !getTautulliKey()) return 0;
+  const n = await syncFullWatchHistory();
+  if (n > 0 && lastFullSyncComplete) db.setSetting(GROUPED_BACKFILL_FLAG, '1');
+  return n;
+}
+
+module.exports = { ensureGroupedHistoryBackfill, mapTautulliHistoryRow, supersededHistoryIds, getWatchedMovieKeys, getWatchedShowKeys, getFullHistory, getViewStats, getPopularItems, syncWatchHistory, syncFullWatchHistory, getGlobalViewStats, hasWatchHistoryData };

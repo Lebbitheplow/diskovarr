@@ -4,6 +4,7 @@ const tmdbService = require('./tmdb');
 const { buildPreferenceProfile, partialShuffle, tieredSample, getRelatedForItem, seesNothing, resolveAccess } = require('./recommender');
 const db = require('../db/database');
 const libraryAccess = require('./libraryAccess');
+const historyIdentity = require('./historyIdentity');
 const C = require('./recommend/constants');
 const affinity = require('./recommend/affinity');
 
@@ -344,14 +345,18 @@ async function getTopWatchedTmdbIds(userId) {
   const topMovieIds = [], topTvIds = [], topMovieKeys = [], topTvKeys = [];
   for (const { key } of scored) {
     if (topMovieIds.length >= 35 && topTvIds.length >= 25) break;
-    const item = db.getLibraryItemByKey(key);
+    // Titles since removed from the library still seed by their TMDB id; only
+    // live items seed Plex's /related by key.
+    const ent = historyIdentity.resolveEntity(key);
+    const item = ent?.item;
     if (!item?.tmdbId) continue;
+    const liveKey = ent.live ? ent.ratingKey : null;
     if (item.type === 'movie' && topMovieIds.length < 35) {
       topMovieIds.push(item.tmdbId);
-      topMovieKeys.push(key);
+      if (liveKey) topMovieKeys.push(liveKey);
     } else if (item.type === 'show' && topTvIds.length < 25) {
       topTvIds.push(item.tmdbId);
-      topTvKeys.push(key);
+      if (liveKey) topTvKeys.push(liveKey);
     }
   }
 
