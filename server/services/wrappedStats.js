@@ -17,6 +17,7 @@
  */
 const crypto = require('crypto');
 const db = require('../db/database');
+const historyIdentity = require('./historyIdentity');
 const { computePersonality } = require('./wrappedPersonality');
 
 const TOP_N = 5;
@@ -108,8 +109,22 @@ function resolveDriftedPlays(plays) {
     'SELECT rating_key, title, year, thumb, genres FROM library_items WHERE type = ? AND title = ? COLLATE NOCASE LIMIT 5'
   );
   const cache = new Map();
+  const resolved = new Map();
   for (const p of plays) {
     if (p.li_title || !p.entity_key) continue; // present in library, or unkeyed
+    // The archive knows removed and re-keyed titles by identity (TMDB id or
+    // a recorded alias), which beats a title guess.
+    if (!resolved.has(p.entity_key)) resolved.set(p.entity_key, historyIdentity.resolveEntity(p.entity_key));
+    const ent = resolved.get(p.entity_key);
+    if (ent?.live) {
+      p.entity_key = String(ent.ratingKey);
+      p.li_title = ent.item.title;
+      p.li_year = ent.item.year;
+      p.li_thumb = ent.item.thumb;
+      p.li_genres = JSON.stringify(ent.item.genres || []);
+      continue;
+    }
+    if (ent && !p.li_genres) p.li_genres = JSON.stringify(ent.item.genres || []);
     const isShow = p.media_type === 'episode';
     const title = (isShow ? p.parent_title : p.title) || '';
     if (!title) continue;

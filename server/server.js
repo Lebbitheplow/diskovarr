@@ -395,6 +395,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   const plexService = require('./services/plex')
   const tautulliService = require('./services/tautulli')
   const jellyfinService = require('./services/jellyfin')
+  const historyIdentity = require('./services/historyIdentity')
   const reviewFeed = require('./services/reviewFeed')
   const reviewCardCache = require('./services/reviewCardCache')
   const logger = require('./services/logger')
@@ -523,12 +524,22 @@ const server = app.listen(PORT, '0.0.0.0', () => {
       90_000
     )
 
-    // Cache Tautulli watch history 20s after start so the page serves from the DB
+    // Cache Tautulli watch history 20s after start so the page serves from the DB.
+    // The first boot after history moved to grouped (reference_id) keys re-reads
+    // all of Tautulli's history once, dropping stale per-resume copies.
     setTimeout(() => tautulliService.syncWatchHistory()
       .then(n => logger.info(`Watch history synced: ${n} records`))
+      .then(() => tautulliService.ensureGroupedHistoryBackfill())
+      .then(n => { if (n) logger.info(`Watch history re-read with grouped keys: ${n} records`) })
       .catch(err => logger.warn('Startup watch-history sync failed:', err.message)),
       20_000
     )
+
+    // Identify history titles no longer in the library (archive, title match,
+    // TMDB search) and fill unknown runtimes; then every 6h.
+    setTimeout(() => historyIdentity.runBackfill()
+      .then(out => logger.info(`History identity backfill: ${JSON.stringify(out)}`)), 3 * 60_000)
+    setInterval(() => historyIdentity.runBackfill(), 6 * 60 * 60 * 1000)
 
     // Jellyfin: full library + all-user data sync shortly after boot. Both are
     // no-ops when Jellyfin isn't configured/enabled. The rec caches warmed at

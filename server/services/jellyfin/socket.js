@@ -33,7 +33,6 @@ const userData = require('./userData');
 // speeds can't inflate a play. Progress for the row comes from the last
 // reported position.
 const SESSIONS_INTERVAL = '0,1500';
-const MIN_PLAY_SECONDS = 30; // shorter "plays" are channel-surfing noise
 const MAX_GAP_SECONDS = 60; // most playing time one observation gap may add
 const MAX_PLAYBACK_RATE = 2.5; // fastest playback speed treated as progress
 const REPORT_SLACK_SECONDS = 15; // clients report their position every ~10 s
@@ -136,7 +135,9 @@ function finalizePlay(sid, play, now, { suspend = false } = {}) {
     const duration = Math.round(play.positionsSeen
       ? Math.min(play.playingSec, play.progressSec + REPORT_SLACK_SECONDS)
       : play.playingSec);
-    if (duration < MIN_PLAY_SECONDS) return;
+    // Shorter "plays" are noise (channel surfing, a restarted stream): the same
+    // minimum as Playback Reporting plays, matching Tautulli's for Plex.
+    if (duration < userData.MIN_PLAY_SECONDS) return;
     const canonicalId = db.resolveCanonicalUserId(`jf_${play.userId}`);
     const row = userData.historyRowFor(play.userId, canonicalId, play.userName, play.userThumb, play.item, {
       ts: play.startedAt, duration, origin: 'session',

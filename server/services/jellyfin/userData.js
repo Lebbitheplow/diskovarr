@@ -68,8 +68,17 @@ function percentOf(userData, runTimeTicks) {
   return 0;
 }
 
-// A play counts as complete past this share of the runtime (Tautulli's default).
-const COMPLETE_PERCENT = 85;
+// Completion threshold (Tautulli's default) and the unknown-runtime rule are
+// shared with review eligibility.
+const { COMPLETE_PERCENT, UNKNOWN_RUNTIME_WATCHED_SEC } = require('../historyIdentity');
+// Plays shorter than this are noise: an accidental start, a client restarting
+// the stream. Tautulli ignores the same for Plex (its default ignore interval).
+const MIN_PLAY_SECONDS = 120;
+// Without a runtime a viewing can't be judged finished, so a later play joins
+// it only when it starts within this gap.
+const UNKNOWN_RUNTIME_GROUP_GAP_SEC = 24 * 3600;
+// Plays that overlap by more than this ran concurrently (two devices).
+const CONCURRENT_SLACK_SEC = 60;
 // An in-progress (resumable) movie counts as watched past this share — the
 // Tautulli rule the Plex sync applies to movies (getWatchedMovieKeys). Like
 // Plex's onDeck, a resumable episode counts its series at any position.
@@ -99,7 +108,8 @@ function historyRowFor(jfUserId, canonicalId, userName, userThumb, item, play = 
   let duration, percent;
   if (play) {
     duration = Math.max(0, Math.round(play.duration || 0));
-    percent = runtimeSec ? Math.min(100, Math.round((duration / runtimeSec) * 100)) : (played ? 100 : 0);
+    // No runtime (a removed item): completion is unknown, not 0%.
+    percent = runtimeSec ? Math.min(100, Math.round((duration / runtimeSec) * 100)) : (played ? 100 : null);
   } else {
     const positionSec = Math.round((Number(item.UserData?.PlaybackPositionTicks) || 0) / 10_000_000);
     duration = played ? runtimeSec : (runtimeSec ? Math.min(positionSec, runtimeSec) : positionSec);
@@ -115,13 +125,16 @@ function historyRowFor(jfUserId, canonicalId, userName, userThumb, item, play = 
     parentTitle: isEpisode ? (item.SeriesName || null) : null,
     year: item.ProductionYear || null,
     mediaType: isEpisode ? 'episode' : 'movie',
-    thumb: isEpisode
+    thumb: item._thumb !== undefined ? item._thumb : isEpisode
       ? (item.SeriesId ? `/Items/${item.SeriesId}/Images/Primary` : null)
       : (item.ImageTags?.Primary ? `/Items/${item.Id}/Images/Primary` : null),
     watchedAt,
     duration,
     percentComplete: percent,
-    watchedStatus: play ? (percent >= COMPLETE_PERCENT ? 'complete' : 'incomplete') : (played ? 'complete' : 'incomplete'),
+    watchedStatus: play
+      ? (percent == null ? null : percent >= COMPLETE_PERCENT ? 'complete' : 'incomplete')
+      : (played ? 'complete' : 'incomplete'),
+    runtime: runtimeSec || null,
     userName,
     userThumb,
     seasonNumber: isEpisode ? (item.ParentIndexNumber ?? null) : null,
@@ -147,29 +160,96 @@ function pluginFallbackItem(play) {
   return item;
 }
 
-// Rows for one Jellyfin user: one per Playback Reporting play (`plays`,
-// [{ itemId, ts, duration, itemType?, itemName? }]) — independent records, so
-// a play of an item missing from the played lists still produces a row, its
-// metadata taken from `itemsById` or the plugin row — plus one snapshot
-// stand-in per played/in-progress item. writeHistoryRows decides which
-// stand-ins a real play already covers.
-function historyRowsOf(jfUserId, canonicalId, userName, userThumb, movies, episodes, plays = null, itemsById = null) {
+// A history-row item rebuilt from a stored row, for a play whose item Jellyfin
+// no longer lists: the row keeps what was known when the item still existed.
+function itemFromStoredRow(r) {
+  const isEpisode = r.media_type === 'episode';
+  return {
+    Id: String(r.rating_key), Name: r.title || 'Unknown', Type: isEpisode ? 'Episode' : 'Movie',
+    SeriesId: isEpisode ? (r.grandparent_rating_key || null) : null,
+    SeasonId: isEpisode ? (r.parent_rating_key || null) : null,
+    SeriesName: isEpisode ? (r.parent_title || null) : null,
+    ProductionYear: r.year || null,
+    ParentIndexNumber: r.season_number ?? null, IndexNumber: r.episode_number ?? null,
+    RunTimeTicks: r.runtime ? r.runtime * 10_000_000 : 0,
+    _thumb: r.thumb || null,
+  };
+}
+
+// Plugin plays → viewings, the way Tautulli groups Plex sessions: plays under
+// MIN_PLAY_SECONDS are dropped (including the 0-second row the plugin leaves
+// when a client re-sends PlaybackStart), and a play joins the previous play of
+// the same item while that viewing is unfinished — a resumed viewing is one
+// row, a rewatch after finishing is a new one. Concurrent plays (two devices)
+// stay apart. `runtimeSecOf(itemId)` gives the runtime, 0 when unknown.
+// Returns [{ itemId, firstTs, lastTs, duration, itemType, itemName }].
+function groupPlays(plays, runtimeSecOf = () => 0) {
+  const seen = new Set();
+  const kept = [];
+  for (const p of (plays || [])) {
+    if (!p?.itemId || !p.ts) continue;
+    const key = `${p.itemId}|${p.ts}`;
+    if (seen.has(key)) continue; // two plugin rows on the same second collapse
+    seen.add(key);
+    if ((Number(p.duration) || 0) < MIN_PLAY_SECONDS) continue;
+    kept.push(p);
+  }
+  kept.sort((a, b) => a.ts - b.ts || String(a.itemId).localeCompare(String(b.itemId)));
+  const open = new Map();
+  const groups = [];
+  for (const p of kept) {
+    const itemId = String(p.itemId);
+    const duration = Math.round(Number(p.duration));
+    const runtime = runtimeSecOf(itemId) || 0;
+    const g = open.get(itemId);
+    const prevEnd = g ? g.lastTs + g.lastDuration : 0;
+    const unfinished = g && (runtime
+      ? (g.duration / runtime) * 100 < COMPLETE_PERCENT
+      : p.ts - prevEnd <= UNKNOWN_RUNTIME_GROUP_GAP_SEC);
+    if (g && unfinished && p.ts >= prevEnd - CONCURRENT_SLACK_SEC) {
+      g.duration += p.ts < prevEnd ? Math.max(0, p.ts + duration - prevEnd) : duration;
+      g.lastTs = p.ts;
+      g.lastDuration = duration;
+      g.itemType = p.itemType || g.itemType;
+      g.itemName = p.itemName || g.itemName;
+      continue;
+    }
+    const ng = { itemId, firstTs: p.ts, lastTs: p.ts, lastDuration: duration, duration, itemType: p.itemType || null, itemName: p.itemName || null };
+    open.set(itemId, ng);
+    groups.push(ng);
+  }
+  return groups;
+}
+
+// Rows for one Jellyfin user: one per viewing grouped from the Playback
+// Reporting plays (`plays`, [{ itemId, ts, duration, itemType?, itemName? }])
+// — independent of the played lists, so a play of an item missing from them
+// still produces a row, its metadata taken from `itemsById` (listed, stored or
+// looked-up items) or the plugin row — plus one snapshot stand-in per
+// played/in-progress item. writeHistoryRows decides which stand-ins a real
+// play already covers. A viewing's id is its first play (stable as later
+// plays join it); watched_at is its latest play, like Tautulli's grouped rows.
+function historyRowsOf(jfUserId, canonicalId, userName, userThumb, movies, episodes, plays = null, itemsById = null, runtimeFallback = null) {
   const items = [
     ...movies.map(m => ({ ...m, Type: 'Movie', SeriesId: null })),
     ...episodes.map(e => ({ ...e, Type: 'Episode' })),
   ];
   const known = new Map(itemsById || []);
   for (const item of items) known.set(String(item.Id), item);
+  const runtimeSecOf = (id) => {
+    const ticks = Number(known.get(String(id))?.RunTimeTicks) || 0;
+    return ticks ? Math.round(ticks / 10_000_000) : (runtimeFallback?.(String(id)) || 0);
+  };
 
   const rows = [];
-  const seenPlays = new Set();
-  for (const p of (plays || [])) {
-    if (!p?.itemId || !p.ts) continue;
-    const key = `${p.itemId}|${p.ts}`;
-    if (seenPlays.has(key)) continue; // two plugin rows on the same second collapse
-    seenPlays.add(key);
-    const item = known.get(String(p.itemId)) || pluginFallbackItem(p);
-    rows.push(historyRowFor(jfUserId, canonicalId, userName, userThumb, item, { ts: p.ts, duration: p.duration, origin: 'plugin' }));
+  for (const g of groupPlays(plays, runtimeSecOf)) {
+    let item = known.get(g.itemId) || pluginFallbackItem({ itemId: g.itemId, itemType: g.itemType, itemName: g.itemName });
+    if (!item.RunTimeTicks && runtimeSecOf(g.itemId)) item = { ...item, RunTimeTicks: runtimeSecOf(g.itemId) * 10_000_000 };
+    const row = historyRowFor(jfUserId, canonicalId, userName, userThumb, item, {
+      ts: g.lastTs, duration: g.duration, origin: 'plugin', historyId: `jf:${jfUserId}:${g.itemId}:${g.firstTs}`,
+    });
+    row.spanStart = g.firstTs;
+    rows.push(row);
   }
   for (const item of items) {
     // An in-progress item with no play date has nothing to place in history.
@@ -216,31 +296,71 @@ function overlappingPlaySql(origin) {
       AND history_id != ? AND watched_at <= ? AND watched_at + duration >= ?`;
 }
 function overlapParams(row) {
-  const start = Number(row.watchedAt) || 0;
-  const end = start + (Number(row.duration) || 0);
+  const start = Number(row.spanStart ?? row.watchedAt) || 0;
+  const end = (Number(row.watchedAt) || 0) + (Number(row.duration) || 0);
   return [String(row.userId), String(row.ratingKey), String(row.historyId), end + OVERLAP_SLACK_SEC, start - OVERLAP_SLACK_SEC];
+}
+
+// True when `row` resumes `prev` (the user's previous websocket play of the
+// item) — Tautulli's grouping rule: the previous play is unfinished and this
+// one ends no earlier in the item. A concurrent play (two devices) doesn't.
+function resumesPlay(prev, row) {
+  if (!prev || prev.watched_status === 'complete') return false;
+  if (prev.percent_complete == null || row.percentComplete == null) return false;
+  if (Number(row.percentComplete) < Number(prev.percent_complete)) return false;
+  return Number(row.watchedAt) >= Number(prev.watched_at) + Number(prev.duration || 0) - CONCURRENT_SLACK_SEC;
 }
 
 // The websocket tracker's write. It replaces a stand-in of the same play but
 // never another real play; a play Playback Reporting already holds is skipped.
+// A play that resumes an unfinished one extends that row instead of adding
+// another (its watched_at moves to the latest resume, like Tautulli's).
 function replaceJellyfinHistoryRow(row, windowSec = DEDUPE_WINDOW_SEC) {
   if (db.prepare(`SELECT 1 ${overlappingPlaySql('plugin')} LIMIT 1`).get(...overlapParams(row))) return 0;
   deleteStandIns(row.userId, row.ratingKey, row.watchedAt, windowSec);
+  const prev = db.prepare(`
+    SELECT history_id, watched_at, duration, percent_complete, watched_status FROM watch_history
+    WHERE user_id = ? AND rating_key = ? AND source = 'jellyfin' AND origin = 'session'
+      AND history_id != ? AND watched_at <= ?
+    ORDER BY watched_at DESC LIMIT 1
+  `).get(String(row.userId), String(row.ratingKey), String(row.historyId), Number(row.watchedAt) || 0);
+  if (resumesPlay(prev, row)) {
+    db.prepare(`
+      UPDATE watch_history SET watched_at = ?, duration = ?, percent_complete = ?, watched_status = ?, synced_at = ?
+      WHERE history_id = ?
+    `).run(Number(row.watchedAt), Number(prev.duration || 0) + Number(row.duration || 0),
+      Number(row.percentComplete), row.watchedStatus || null, Math.floor(Date.now() / 1000), prev.history_id);
+    return 1;
+  }
   return db.upsertWatchHistoryBatch([{ ...row, origin: 'session' }]);
 }
 
-// Persist one sync's rows. Plugin plays first: a new one displaces the
-// websocket row of the same play and nearby stand-ins. Then the stand-ins no
-// real play covers; each supersedes older in-progress stand-ins of its item
-// (a resumed viewing is one viewing, not one per resume).
-function writeHistoryRows(rows, knownPluginIds = new Set()) {
+// Persist one sync's rows. Plugin viewings first: each displaces the websocket
+// rows and stand-ins of the same plays. With `reconcile` ({ jfUserId,
+// canonicalId, since }) the plugin rows are the complete set for that user
+// from `since` on, so stored plugin rows from then that the set no longer
+// has — plays now grouped into a viewing, plays under the minimum, ids from
+// before the time-zone fix — are removed. Older rows stay: the plugin may
+// have purged them (its retention setting) and Diskovarr keeps that history.
+// Then the stand-ins no real play covers; each supersedes older in-progress
+// stand-ins of its item (a resumed viewing is one viewing, not one per resume).
+function writeHistoryRows(rows, reconcile = null) {
   const plugin = rows.filter(r => r.origin === 'plugin');
   db.withTransaction(() => {
     const dropSessionCopy = db.prepare(`DELETE ${overlappingPlaySql('session')}`);
     for (const r of plugin) {
-      if (knownPluginIds.has(r.historyId)) continue; // reconciled when first imported
       dropSessionCopy.run(...overlapParams(r));
       deleteStandIns(r.userId, r.ratingKey, r.watchedAt);
+      if (r.spanStart != null && r.spanStart !== r.watchedAt) deleteStandIns(r.userId, r.ratingKey, r.spanStart);
+    }
+    if (reconcile && reconcile.since != null) {
+      const keep = new Set(plugin.map(r => String(r.historyId)));
+      const stored = db.prepare(`
+        SELECT history_id FROM watch_history
+        WHERE user_id = ? AND source = 'jellyfin' AND origin = 'plugin' AND history_id LIKE ? AND watched_at >= ?
+      `).all(String(reconcile.canonicalId), `jf:${reconcile.jfUserId}:%`, Number(reconcile.since));
+      const del = db.prepare('DELETE FROM watch_history WHERE history_id = ?');
+      for (const r of stored) if (!keep.has(String(r.history_id))) del.run(r.history_id);
     }
   });
   db.upsertWatchHistoryBatch(plugin);
@@ -269,8 +389,9 @@ function realPlayWatchedKeys(canonicalId) {
     SELECT DISTINCT CASE WHEN media_type = 'episode' THEN grandparent_rating_key ELSE rating_key END AS k
     FROM watch_history
     WHERE user_id = ? AND source = 'jellyfin' AND origin IN ('session', 'plugin')
-      AND (media_type = 'episode' OR watched_status = 'complete' OR percent_complete > ?)
-  `).all(String(canonicalId), IN_PROGRESS_PERCENT).map(r => r.k).filter(Boolean).map(String);
+      AND (media_type = 'episode' OR watched_status = 'complete' OR percent_complete > ?
+           OR (percent_complete IS NULL AND duration >= ?))
+  `).all(String(canonicalId), IN_PROGRESS_PERCENT, UNKNOWN_RUNTIME_WATCHED_SEC).map(r => r.k).filter(Boolean).map(String);
 }
 
 // ── Playback Reporting plugin (optional per-play backfill) ───────────────────
@@ -302,16 +423,21 @@ async function probePlaybackReporting(force = false) {
 }
 
 // Per-play records for one user: [{ itemId, ts, duration, itemType, itemName }]
-// (duration in seconds).
+// (duration in seconds). The plugin stores DateCreated as the Jellyfin host's
+// local time with no zone; SQLite's 'utc' modifier converts it on that host
+// (the zone the plugin wrote it in, DST included). Parsing it here would read
+// it in Diskovarr's zone instead, hours off whenever the two differ.
 async function getPlaybackReportingPlays(jfUserId) {
   const guid = String(jfUserId).replace(/[^0-9a-fA-F-]/g, '');
   const rows = await customQuery(
-    "SELECT DateCreated, ItemId, PlayDuration, UserId, ItemType, ItemName FROM PlaybackActivity " +
+    "SELECT DateCreated, CAST(strftime('%s', DateCreated, 'utc') AS INTEGER) AS Ts, " +
+    "ItemId, PlayDuration, UserId, ItemType, ItemName FROM PlaybackActivity " +
     `WHERE ItemType IN ('Movie','Episode') AND REPLACE(UserId, '-', '') = REPLACE('${guid}', '-', '')`
   );
+  const utcOf = (r) => { const n = Number(r.Ts); return Number.isFinite(n) && n > 0 ? n : 0; };
   return rows
     .map(r => ({
-      itemId: String(r.ItemId || ''), ts: tsOf(r.DateCreated), duration: Number(r.PlayDuration) || 0,
+      itemId: String(r.ItemId || ''), ts: utcOf(r) || tsOf(r.DateCreated), duration: Number(r.PlayDuration) || 0,
       itemType: r.ItemType ? String(r.ItemType) : null, itemName: r.ItemName ? String(r.ItemName) : null,
     }))
     .filter(r => r.itemId && r.ts > 0);
@@ -335,6 +461,29 @@ async function lookupItems(ids) {
   return found;
 }
 
+// Stored metadata for items Jellyfin no longer lists (any user's row of the
+// item; the most recently synced one wins).
+function storedItems(ids) {
+  const out = new Map();
+  if (!ids.length) return out;
+  const get = db.prepare(`
+    SELECT rating_key, title, parent_title, year, media_type, thumb, grandparent_rating_key,
+           parent_rating_key, season_number, episode_number, runtime
+    FROM watch_history WHERE rating_key = ? AND source = 'jellyfin'
+    ORDER BY (runtime IS NULL), synced_at DESC LIMIT 1
+  `);
+  for (const id of ids) {
+    const r = get.get(String(id));
+    if (r) out.set(String(id), itemFromStoredRow(r));
+  }
+  return out;
+}
+
+// A removed movie's runtime from its archived library row (seconds, 0 unknown).
+function archivedRuntimeSec(itemId) {
+  return Number(db.getArchivedItem(itemId)?.runtime) || 0;
+}
+
 async function syncUserData(jfUser) {
   const jfUserId = jfUser.id;
   const diskovarrId = `jf_${jfUserId}`;
@@ -348,29 +497,33 @@ async function syncUserData(jfUser) {
   const resumeMovies = inProgress.filter(i => i.Type !== 'Episode' && !i.SeriesId);
   const resumeEpisodes = inProgress.filter(i => i.Type === 'Episode' || i.SeriesId);
 
-  // Per-play rows from Playback Reporting when the plugin is installed, plus
-  // one snapshot stand-in per played/in-progress item that no real play covers.
+  // Viewings grouped from the Playback Reporting plays when the plugin is
+  // installed, plus one snapshot stand-in per played/in-progress item that no
+  // real play covers.
   let plays = null;
   if (await probePlaybackReporting()) {
     try { plays = await getPlaybackReportingPlays(jfUserId); }
     catch (err) { console.warn(`[jellyfin] Playback Reporting query failed for ${jfUser.name}: ${err.message}`); }
   }
-  const knownPluginIds = new Set(db.prepare(
-    "SELECT history_id FROM watch_history WHERE user_id = ? AND source = 'jellyfin' AND origin = 'plugin'"
-  ).all(String(canonicalId)).map(r => String(r.history_id)));
   const listedIds = new Set([...playedIds, ...inProgress.map(i => String(i.Id))]);
-  let itemsById = null;
+  const itemsById = new Map();
+  let reconcile = null;
   if (plays?.length) {
-    // A stored plugin row keeps its metadata when the item has left the lists;
-    // only new plays of unlisted items need a lookup.
-    const isNew = (p) => !knownPluginIds.has(`jf:${jfUserId}:${p.itemId}:${p.ts}`);
-    plays = plays.filter(p => listedIds.has(p.itemId) || isNew(p));
-    const unknown = [...new Set(plays.filter(p => !listedIds.has(p.itemId)).map(p => p.itemId))];
-    if (unknown.length) itemsById = await lookupItems(unknown);
+    // Items that left the lists keep the metadata their stored rows recorded;
+    // only items never seen before need a lookup.
+    const unlisted = [...new Set(plays.filter(p => !listedIds.has(p.itemId)).map(p => p.itemId))];
+    for (const [id, item] of storedItems(unlisted)) itemsById.set(id, item);
+    const unknown = unlisted.filter(id => !itemsById.has(id));
+    if (unknown.length) for (const [id, item] of await lookupItems(unknown)) itemsById.set(id, item);
+    // First sync after the time-zone fix: old rows may sit up to 14h off.
+    const flag = `jf_plugin_history_v2:${jfUserId}`;
+    const margin = db.getSetting(flag) === '1' ? 0 : 14 * 3600;
+    reconcile = { jfUserId, canonicalId, since: plays.reduce((m, p) => Math.min(m, p.ts), Infinity) - margin, flag };
   }
   const rows = historyRowsOf(jfUserId, canonicalId, jfUser.name, userThumb,
-    [...movies, ...resumeMovies], [...episodes, ...resumeEpisodes], plays, itemsById);
-  writeHistoryRows(rows, knownPluginIds);
+    [...movies, ...resumeMovies], [...episodes, ...resumeEpisodes], plays, itemsById, archivedRuntimeSec);
+  writeHistoryRows(rows, reconcile);
+  if (reconcile) db.setSetting(reconcile.flag, '1');
 
   // Watched keys: movies by their own id, episodes roll up to the series id
   // (library_items stores shows, never episodes) — matching the Plex sync,
@@ -527,5 +680,5 @@ module.exports = {
   queryUserItems, getPlayedItems, historyRowsOf, historyRowFor, syncUserData, syncAllUsers, syncFavoritesWatchlist,
   setFavorite, setLikes, syncReviewRating, getFullHistoryFromDb,
   hasRealJellyfinPlay, replaceJellyfinHistoryRow, writeHistoryRows, probePlaybackReporting, getPlaybackReportingPlays,
-  COMPLETE_PERCENT, IN_PROGRESS_PERCENT, DEDUPE_WINDOW_SEC,
+  groupPlays, COMPLETE_PERCENT, IN_PROGRESS_PERCENT, DEDUPE_WINDOW_SEC, MIN_PLAY_SECONDS, UNKNOWN_RUNTIME_WATCHED_SEC,
 };

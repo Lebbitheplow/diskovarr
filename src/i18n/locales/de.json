@@ -1233,5 +1233,11 @@
   "Jellyfin history refreshed for {{n}} user(s). Only each title’s latest play is available; install the Playback Reporting plugin for full history.": "Jellyfin-Verlauf für {{n}} Nutzer aktualisiert. Nur die letzte Wiedergabe jedes Titels ist verfügbar; installiere das Plugin Playback Reporting für den vollständigen Verlauf.",
   "History refresh failed — check the Jellyfin connection": "Verlauf-Aktualisierung fehlgeschlagen — Jellyfin-Verbindung prüfen",
   "Browser URL": "Browser-URL",
-  "Address used by Play links. Leave empty to hide them.": "Adresse für Wiedergabe-Links. Leer lassen, um sie auszublenden."
+  "Address used by Play links. Leave empty to hide them.": "Adresse für Wiedergabe-Links. Leer lassen, um sie auszublenden.",
+  "Not matched to a library item — can't save a review for this entry.": "Keinem Bibliothekseintrag zugeordnet – für diesen Eintrag kann keine Bewertung gespeichert werden.",
+  "This title is no longer in the library. Find it on TMDB to review it.": "Dieser Titel ist nicht mehr in der Bibliothek. Suche ihn auf TMDB, um ihn zu bewerten.",
+  "Search TMDB": "TMDB durchsuchen",
+  "Linked to {{title}}": "Verknüpft mit {{title}}",
+  "Couldn't link this title": "Dieser Titel konnte nicht verknüpft werden",
+  "Completion unknown: the title is no longer in the library": "Fortschritt unbekannt: Der Titel ist nicht mehr in der Bibliothek"
 }

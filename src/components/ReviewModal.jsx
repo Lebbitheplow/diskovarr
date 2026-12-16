@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { reviewsApi, searchApi, tmdbApi } from '../services/api'
+import { reviewsApi, searchApi, tmdbApi, historyApi } from '../services/api'
 import { useToast } from '../context/ToastContext'
 import { useAuth } from '../context/AuthContext'
 import ShareModal from './ShareModal'
@@ -73,6 +73,75 @@ function fmtWatchedDate(ts) {
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
+// Search TMDB for a history title the server couldn't identify (removed from
+// the library before its identity was kept) and link the two.
+function TmdbMatchPicker({ historyItem, mediaType, onMatched }) {
+  const { t } = useTranslation()
+  const { success: toastSuccess, error: toastError } = useToast()
+  const [query, setQuery] = useState(() => (mediaType === 'tv' ? historyItem?.parentTitle : historyItem?.title) || '')
+  const [results, setResults] = useState(null)
+  const [busy, setBusy] = useState(false)
+
+  const runSearch = useCallback(async (e) => {
+    e?.preventDefault()
+    if (query.trim().length < 2) return
+    setBusy(true)
+    try {
+      const { data } = await searchApi.getSuggestions(query.trim())
+      setResults((data?.results || []).filter(r => r.mediaType === mediaType))
+    } catch {
+      setResults([])
+    }
+    setBusy(false)
+  }, [query, mediaType])
+
+  const pick = useCallback(async (r) => {
+    setBusy(true)
+    try {
+      const { data } = await historyApi.match({ ratingKey: historyItem.matchKey, mediaType, tmdbId: r.tmdbId })
+      toastSuccess(t('Linked to {{title}}', { title: data?.title || r.title }))
+      onMatched(data)
+    } catch (err) {
+      toastError(err?.message || t("Couldn't link this title"))
+    }
+    setBusy(false)
+  }, [historyItem, mediaType, onMatched, toastSuccess, toastError, t])
+
+  return (
+    <div style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border)', borderRadius: '6px', padding: '10px 12px', fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>
+      <div style={{ marginBottom: '8px' }}>{t('This title is no longer in the library. Find it on TMDB to review it.')}</div>
+      <form onSubmit={runSearch} style={{ display: 'flex', gap: '6px' }}>
+        <input
+          className="edit-modal-input"
+          value={query}
+          onChange={e => setQuery(e.target.value)}
+          aria-label={t('Search TMDB')}
+          style={{ flex: 1, minWidth: 0 }}
+        />
+        <button type="submit" className="btn-page" disabled={busy || query.trim().length < 2}>{t('Search TMDB')}</button>
+      </form>
+      {results && results.length === 0 && <div style={{ marginTop: '8px' }}>{t('No matches')}</div>}
+      {results && results.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' }}>
+          {results.map(r => (
+            <button
+              key={r.tmdbId}
+              type="button"
+              className="btn-page"
+              disabled={busy}
+              onClick={() => pick(r)}
+              style={{ display: 'flex', alignItems: 'center', gap: '8px', textAlign: 'left', padding: '4px 8px' }}
+            >
+              {r.posterUrl ? <img src={r.posterUrl} alt="" style={{ width: '24px', height: '36px', objectFit: 'cover', borderRadius: '2px' }} /> : null}
+              <span>{r.title}{r.year ? ` (${r.year})` : ''}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function ReviewModal({ onClose, historyItem, onSave }) {
   useModalOpen()
   const { t } = useTranslation()
@@ -84,10 +153,16 @@ export default function ReviewModal({ onClose, historyItem, onSave }) {
   const [showShare, setShowShare] = useState(false)
 
   const isEpisode = historyItem?.mediaType === 'episode'
-  const reviewMediaType = isEpisode ? 'tv' : (historyItem?.mediaType === 'show' ? 'tv' : 'movie')
-  const reviewTmdbId = historyItem?.tmdbId
-  // Fallback identity for library items with no TMDB match (keyed by Plex rating_key).
-  const reviewRatingKey = historyItem?.reviewRatingKey || historyItem?.ratingKey || null
+  // A title the server couldn't identify can be linked to TMDB from here;
+  // `matched` then supplies its identity.
+  const [matched, setMatched] = useState(null)
+  const reviewMediaType = matched?.reviewMediaType
+    || (isEpisode ? 'tv' : (historyItem?.mediaType === 'show' ? 'tv' : 'movie'))
+  const reviewTmdbId = matched ? matched.tmdbId : historyItem?.tmdbId
+  // Fallback identity for titles with no TMDB match: the server-resolved
+  // rating_key. A history row's own key is not one (an episode, or a title the
+  // server couldn't identify), so there is no fallback to it.
+  const reviewRatingKey = (matched ? matched.reviewRatingKey : historyItem?.reviewRatingKey) || null
   // Items with no TMDB id are reviewed via their Plex rating_key; the history
   // endpoint attaches the existing review inline, so seed initial state from it.
   const seededReview = (!reviewTmdbId && reviewRatingKey && historyItem?.review) ? historyItem.review : null
@@ -412,11 +487,20 @@ export default function ReviewModal({ onClose, historyItem, onSave }) {
                 </div>
               )}
 
-              {!reviewTmdbId && !reviewRatingKey && (
+              {!reviewTmdbId && !reviewRatingKey && (historyItem?.matchable && historyItem?.matchKey ? (
+                <TmdbMatchPicker
+                  historyItem={historyItem}
+                  mediaType={isEpisode ? 'tv' : 'movie'}
+                  onMatched={(m) => {
+                    setMatched(m)
+                    if (m.title) setMediaInfo(prev => ({ ...prev, title: m.title, year: m.year || prev?.year || null }))
+                  }}
+                />
+              ) : (
                 <div style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border)', borderRadius: '6px', padding: '8px 12px', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>
-                  Not matched to a library item — can't save a review for this entry.
+                  {t("Not matched to a library item — can't save a review for this entry.")}
                 </div>
-              )}
+              ))}
 
               <div className="review-modal-actions" style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 {hasReview && !deleteConfirm && (
@@ -442,8 +526,8 @@ export default function ReviewModal({ onClose, historyItem, onSave }) {
                     <button
                       className="edit-modal-save"
                       onClick={handleSave}
-                      disabled={saving || rating === 0 || !reviewTmdbId}
-                      style={{ opacity: (rating === 0 || !reviewTmdbId) ? 0.5 : 1 }}
+                      disabled={saving || rating === 0 || (!reviewTmdbId && !reviewRatingKey)}
+                      style={{ opacity: (rating === 0 || (!reviewTmdbId && !reviewRatingKey)) ? 0.5 : 1 }}
                     >
                       {saving ? 'Saving...' : 'Save Review'}
                     </button>

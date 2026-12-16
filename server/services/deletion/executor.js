@@ -209,6 +209,8 @@ async function deleteItem(item, profile) {
 
   // Drop the cached row immediately (the next section resync would prune it
   // anyway) and flush the in-memory library cache.
+  // Archived first, so watch history keeps the title's identity and runtime.
+  db.archiveLibraryItemsByKeys([String(item.ratingKey)]);
   db.prepare('DELETE FROM library_items WHERE rating_key = ?').run(String(item.ratingKey));
   try { plexService.invalidateCache(); } catch {}
 

@@ -247,6 +247,8 @@ export const adminApi = {
 export const historyApi = {
   getHistory: (params) => api.get('/history', { params }),
   getUsers: () => api.get('/history/users'),
+  // Link a history title the server couldn't identify to a TMDB title.
+  match: ({ ratingKey, mediaType, tmdbId }) => api.post('/history/match', { ratingKey, mediaType, tmdbId }),
 }
 
 /** Diskovarr Wrapped */

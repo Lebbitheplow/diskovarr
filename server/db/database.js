@@ -11,10 +11,17 @@ db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
 // that rebuild tables pause/restore this pragma themselves.
 db.exec('PRAGMA foreign_keys=ON;');
 
+// Re-entrant: a nested call joins the outer transaction.
+let txDepth = 0;
 function withTransaction(fn) {
+  if (txDepth > 0) {
+    txDepth++;
+    try { return fn(); } finally { txDepth--; }
+  }
   db.exec('BEGIN');
-  try { const r = fn(); db.exec('COMMIT'); return r; }
-  catch (e) { db.exec('ROLLBACK'); throw e; }
+  txDepth = 1;
+  try { const r = fn(); txDepth = 0; db.exec('COMMIT'); return r; }
+  catch (e) { txDepth = 0; db.exec('ROLLBACK'); throw e; }
 }
 
 // Schema
@@ -1314,6 +1321,37 @@ db.exec(`CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, ran_at IN
         `);
       },
     },
+    {
+      // History identity that outlives the library. When an item is removed
+      // (pruned, deleted, re-keyed by a re-add), its library row is archived
+      // so watch history keeps its TMDB identity, runtime and the features the
+      // taste profile reads. Rows the archive never saw are resolved later by
+      // title or TMDB search (matched_by records how); alias_of points an old
+      // key at the live item that replaced it. watch_history.runtime (seconds,
+      // NULL = unknown) lets a play's completion be shown as unknown, not 0%.
+      name: 'history_identity_v1',
+      sql: () => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS library_item_archive (
+            rating_key TEXT PRIMARY KEY,
+            source TEXT NOT NULL DEFAULT 'plex',
+            type TEXT,
+            title TEXT,
+            year INTEGER,
+            tmdb_id TEXT,
+            tvdb_id TEXT,
+            runtime INTEGER,
+            alias_of TEXT,
+            row_json TEXT,
+            matched_by TEXT NOT NULL DEFAULT 'library',
+            archived_at INTEGER NOT NULL DEFAULT (unixepoch())
+          );
+          CREATE INDEX IF NOT EXISTS idx_archive_tmdb ON library_item_archive(tmdb_id, type);
+          ALTER TABLE watch_history ADD COLUMN runtime INTEGER;
+          CREATE INDEX IF NOT EXISTS idx_wh_show ON watch_history(user_id, grandparent_rating_key);
+        `);
+      },
+    },
   ].forEach(({ name, sql }) => {
    const already = db.prepare('SELECT 1 FROM migrations WHERE name = ?').get(name);
    if (!already) {
@@ -1361,7 +1399,10 @@ const stmtUpsertItem = db.prepare(`
     content_rating=excluded.content_rating, added_at=excluded.added_at, summary=excluded.summary,
     synced_at=excluded.synced_at, rating=excluded.rating, rating_image=excluded.rating_image,
     audience_rating_image=excluded.audience_rating_image, studio=excluded.studio,
-    tmdb_id=excluded.tmdb_id, tvdb_id=excluded.tvdb_id, leaf_count=excluded.leaf_count, writers=excluded.writers,
+    -- An id the listing no longer carries keeps the stored one (a TMDB id
+    -- resolved from a TVDB id by services/historyIdentity survives resyncs).
+    tmdb_id=COALESCE(excluded.tmdb_id, library_items.tmdb_id), tvdb_id=COALESCE(excluded.tvdb_id, library_items.tvdb_id),
+    leaf_count=excluded.leaf_count, writers=excluded.writers,
     countries=excluded.countries, collections=excluded.collections, edition=excluded.edition,
     release_date=excluded.release_date, duration=excluded.duration,
     video_resolution=excluded.video_resolution, file_size=excluded.file_size,
@@ -1410,10 +1451,84 @@ function pruneLibrarySectionItems(sectionId, validRatingKeys) {
   const stale = existing.filter(r => !keep.has(String(r.rating_key))).map(r => r.rating_key);
   if (stale.length === 0) return 0;
   withTransaction(() => {
+    archiveLibraryItemsByKeys(stale);
     const del = db.prepare('DELETE FROM library_items WHERE rating_key = ?');
     for (const key of stale) del.run(key);
   });
   return stale.length;
+}
+
+// ── Library item archive (history identity beyond the library) ───────────────
+// A removed item's last library row, so watch history and reviews keep its
+// TMDB id, runtime and taste features. Archived on every removal path (prune,
+// section delete/clear, the deletion executor); a live row with the same key
+// always takes precedence (services/historyIdentity.resolveEntity).
+const stmtArchiveItem = db.prepare(`
+  INSERT INTO library_item_archive
+    (rating_key, source, type, title, year, tmdb_id, tvdb_id, runtime, alias_of, row_json, matched_by, archived_at)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+  ON CONFLICT(rating_key) DO UPDATE SET
+    source=excluded.source, type=excluded.type, title=excluded.title, year=excluded.year,
+    tmdb_id=COALESCE(excluded.tmdb_id, library_item_archive.tmdb_id),
+    tvdb_id=COALESCE(excluded.tvdb_id, library_item_archive.tvdb_id),
+    runtime=COALESCE(excluded.runtime, library_item_archive.runtime),
+    alias_of=excluded.alias_of, row_json=COALESCE(excluded.row_json, library_item_archive.row_json),
+    matched_by=excluded.matched_by, archived_at=excluded.archived_at
+`);
+
+// Upsert one archive entry. `row` (optional) is a raw library_items row whose
+// fields fill anything `entry` leaves out.
+function upsertArchivedItem(entry, row = null) {
+  const r = row || {};
+  const pick = (k, rk) => (entry[k] !== undefined ? entry[k] : (r[rk] ?? null));
+  const tmdb = pick('tmdbId', 'tmdb_id');
+  const tvdb = pick('tvdbId', 'tvdb_id');
+  const runtime = entry.runtime !== undefined ? entry.runtime
+    : (Number(r.duration) > 0 ? Math.round(Number(r.duration) / 1000) : null);
+  stmtArchiveItem.run(
+    String(entry.ratingKey ?? r.rating_key),
+    pick('source', 'source') || 'plex',
+    pick('type', 'type'),
+    pick('title', 'title'),
+    pick('year', 'year') != null ? Number(pick('year', 'year')) : null,
+    tmdb != null && tmdb !== '' ? String(tmdb) : null,
+    tvdb != null && tvdb !== '' ? String(tvdb) : null,
+    runtime != null ? Math.round(Number(runtime)) || null : null,
+    entry.aliasOf != null ? String(entry.aliasOf) : null,
+    entry.rowJson !== undefined ? entry.rowJson : (row ? JSON.stringify(row) : null),
+    entry.matchedBy || 'library',
+    Math.floor(Date.now() / 1000),
+  );
+}
+
+function archiveLibraryRows(rows) {
+  if (!rows?.length) return 0;
+  withTransaction(() => { for (const r of rows) upsertArchivedItem({ ratingKey: r.rating_key }, r); });
+  return rows.length;
+}
+
+function archiveLibraryItemsByKeys(keys) {
+  const list = [...new Set((keys || []).map(String))];
+  const get = db.prepare('SELECT * FROM library_items WHERE rating_key = ?');
+  return archiveLibraryRows(list.map(k => get.get(k)).filter(Boolean));
+}
+
+function getArchivedItem(ratingKey) {
+  if (ratingKey == null) return null;
+  return db.prepare('SELECT * FROM library_item_archive WHERE rating_key = ?').get(String(ratingKey)) || null;
+}
+
+// Archived keys that carry one TMDB identity ('movie' | 'tv').
+function getArchivedKeysByTmdbId(tmdbId, mediaType) {
+  const type = mediaType === 'tv' ? 'show' : 'movie';
+  return db.prepare('SELECT rating_key FROM library_item_archive WHERE tmdb_id = ? AND type = ?')
+    .all(String(tmdbId), type).map(r => String(r.rating_key));
+}
+
+// Archived keys that alias (point at) a live item.
+function getArchivedAliasKeys(liveKey) {
+  return db.prepare('SELECT rating_key FROM library_item_archive WHERE alias_of = ?')
+    .all(String(liveKey)).map(r => String(r.rating_key));
 }
 
 // Update detail-only fields (producers, labels) fetched from /library/metadata, and stamp
@@ -1550,8 +1665,8 @@ const stmtUpsertWatchHistory = db.prepare(`
     (history_id, user_id, rating_key, grandparent_rating_key, parent_rating_key,
      title, parent_title, year, media_type, thumb, watched_at, duration,
      percent_complete, watched_status, user_name, user_thumb, season_number,
-     episode_number, bitrate, resolution, synced_at, source, origin)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     episode_number, bitrate, resolution, synced_at, source, origin, runtime)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(history_id) DO UPDATE SET
     user_id=excluded.user_id, rating_key=excluded.rating_key,
     grandparent_rating_key=excluded.grandparent_rating_key,
@@ -1562,7 +1677,8 @@ const stmtUpsertWatchHistory = db.prepare(`
     user_name=excluded.user_name, user_thumb=excluded.user_thumb,
     season_number=excluded.season_number, episode_number=excluded.episode_number,
     bitrate=excluded.bitrate, resolution=excluded.resolution, synced_at=excluded.synced_at,
-    source=excluded.source, origin=excluded.origin
+    source=excluded.source, origin=excluded.origin,
+    runtime=COALESCE(excluded.runtime, watch_history.runtime)
   WHERE NOT (COALESCE(excluded.origin, '') = 'snapshot'
              AND COALESCE(watch_history.origin, '') IN ('session', 'plugin'))
 `);
@@ -1591,7 +1707,8 @@ function upsertWatchHistoryBatch(rows) {
         r.thumb || null,
         r.watchedAt ? Number(r.watchedAt) : 0,
         r.duration ? Number(r.duration) : 0,
-        r.percentComplete ? Number(r.percentComplete) : 0,
+        // NULL = unknown completion (a play of a removed item with no runtime).
+        r.percentComplete === null ? null : (Number(r.percentComplete) || 0),
         r.watchedStatus || null,
         r.userName || null,
         r.userThumb || null,
@@ -1601,7 +1718,8 @@ function upsertWatchHistoryBatch(rows) {
         r.resolution || null,
         now,
         r.source || 'plex',
-        r.origin || null
+        r.origin || null,
+        r.runtime ? Math.round(Number(r.runtime)) : null
       );
       count++;
     }
@@ -1623,8 +1741,10 @@ function rowToWatchHistoryItem(r) {
     thumb: r.thumb || null,
     watchedAt: r.watched_at || 0,
     duration: r.duration || 0,
-    percentComplete: r.percent_complete || 0,
-    watchedStatus: r.watched_status || 'incomplete',
+    // null = unknown (no runtime for a removed item), shown as such.
+    percentComplete: r.percent_complete == null ? null : r.percent_complete,
+    watchedStatus: r.watched_status || (r.percent_complete == null ? 'unknown' : 'incomplete'),
+    runtime: r.runtime || null,
     userName: r.user_name || null,
     userThumb: r.user_thumb || null,
     seasonNumber: r.season_number || null,
@@ -1686,8 +1806,12 @@ function queryWatchHistory(opts = {}) {
   }
 
   if (reviewedByUserId != null) {
+    // Removed items resolve through the archive (their last library row).
     where.push(`EXISTS (
-      SELECT 1 FROM library_items li
+      SELECT 1 FROM (
+        SELECT rating_key, tmdb_id, type FROM library_items
+        UNION ALL SELECT rating_key, tmdb_id, type FROM library_item_archive
+      ) li
       JOIN reviews r ON r.user_id = ?
         AND (
           (li.tmdb_id IS NOT NULL
@@ -1907,6 +2031,9 @@ function clearAllUserWatched() {
 }
 
 function clearLibraryDb(sectionId) {
+  archiveLibraryRows(sectionId
+    ? db.prepare('SELECT * FROM library_items WHERE section_id = ?').all(String(sectionId))
+    : db.prepare('SELECT * FROM library_items').all());
   if (sectionId) {
     db.prepare('DELETE FROM library_items WHERE section_id = ?').run(String(sectionId));
     db.prepare('DELETE FROM sync_log WHERE key = ?').run(`library_${sectionId}`);
@@ -4372,6 +4499,7 @@ function getLibraryItemCount(sectionId) {
  */
 function deleteLibraryItems(sectionId) {
   const sid = String(sectionId);
+  archiveLibraryRows(db.prepare('SELECT * FROM library_items WHERE section_id = ?').all(sid));
   // Remove watched rows for this section's items before deleting the items themselves
   db.prepare('DELETE FROM user_watched WHERE rating_key IN (SELECT rating_key FROM library_items WHERE section_id = ?)').run(sid);
   db.prepare('DELETE FROM library_items WHERE section_id = ?').run(sid);
@@ -4925,6 +5053,7 @@ module.exports = {
   upsertJellyfinUser, seedJellyfinUser, resolveCanonicalUserId, getKnownUserById, getLinkedJellyfinRow,
   getJellyfinUsers, linkJellyfinAccount, unlinkJellyfinAccount, mergeUserData, enforceOneJellyfinLinkPerUser, setPreferredSource,
   upsertManyItems, pruneLibrarySectionItems, getLibraryItemsFromDb, getLibraryItemsBySource, getLibraryItemByKey,
+  upsertArchivedItem, archiveLibraryRows, archiveLibraryItemsByKeys, getArchivedItem, getArchivedKeysByTmdbId, getArchivedAliasKeys, rowToItem,
   getLibraryItemByKeyFor, withTransaction,
   updateItemDetailFields, updateLastEpisodeAdded, getItemsNeedingDetailSync,
   replaceWatchedBatch, getWatchedKeysFromDb,

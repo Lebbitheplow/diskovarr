@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,6 +10,7 @@ const nodeRequire = createRequire(import.meta.url)
 const db = nodeRequire('../server/db/database.js')
 const library = nodeRequire('../server/services/jellyfin/library.js')
 const socket = nodeRequire('../server/services/jellyfin/socket.js')
+const userData = nodeRequire('../server/services/jellyfin/userData.js')
 
 db.setSetting('jellyfin_url', 'http://jellyfin.test:8096')
 db.setSetting('jellyfin_api_key', 'test-key')
@@ -213,7 +214,16 @@ describe('jellyfin socket', () => {
   })
 })
 
+// The accounting tests use short plays; the production minimum (120 s) has
+// its own test below.
+const lowerMinimum = () => {
+  let saved
+  beforeAll(() => { saved = userData.MIN_PLAY_SECONDS; userData.MIN_PLAY_SECONDS = 30 })
+  afterAll(() => { userData.MIN_PLAY_SECONDS = saved })
+}
+
 describe('per-play history from Sessions messages', () => {
+  lowerMinimum()
   const movie = { Id: 'm-1', Name: 'Heat', Type: 'Movie', ProductionYear: 1995, RunTimeTicks: 100 * 10_000_000, ImageTags: { Primary: 't' } }
   const episode = { Id: 'e-1', Name: 'Pilot', Type: 'Episode', SeriesId: 's-1', SeriesName: 'The Wire', SeasonId: 'sea-1', ParentIndexNumber: 1, IndexNumber: 1, RunTimeTicks: 100 * 10_000_000 }
   const session = (id, item, positionSec, extra = {}) => ({
@@ -319,6 +329,7 @@ describe('per-play history from Sessions messages', () => {
 })
 
 describe('played-time accounting (pauses, seeks, reconnects)', () => {
+  lowerMinimum()
   const movie = { Id: 'm-acct', Name: 'Ronin', Type: 'Movie', RunTimeTicks: 2000 * 10_000_000 }
   const rows = () => db.prepare("SELECT * FROM watch_history WHERE source = 'jellyfin' ORDER BY watched_at, history_id").all()
   // A session observation: position in seconds (null = the player sent none).
@@ -330,10 +341,10 @@ describe('played-time accounting (pauses, seeks, reconnects)', () => {
   const at = (sec, list) => { vi.setSystemTime(t0 + sec * 1000); socket.handleSessions(list) }
   // Observations every 10 s from `from` to `to` (inclusive) for each session,
   // the position advancing at `rate` from `pos` (null = no position reported).
-  const playFor = (sids, from, to, pos, { rate = 1, paused = false } = {}) => {
+  const playFor = (sids, from, to, pos, { rate = 1, paused = false, item = movie } = {}) => {
     for (let t = from; t <= to; t += 10) {
       const p = pos == null ? null : (paused ? pos : pos + (t - from) * rate)
-      at(t, [].concat(sids).map(sid => obs(sid, p, { paused })))
+      at(t, [].concat(sids).map(sid => obs(sid, p, { paused, item })))
     }
   }
 
@@ -403,13 +414,23 @@ describe('played-time accounting (pauses, seeks, reconnects)', () => {
     expect(all[0]).toMatchObject({ duration: 242, watched_at: t0 / 1000, history_id: `jfs:guid-acct:m-acct:p8:${t0 / 1000}` })
   })
 
-  it('starts a new play when the reconnect comes long after the drop', () => {
+  it('a reconnect long after the drop is a new play, which resumes the unfinished row', () => {
     playFor('p9', 0, 120, 0)
     vi.setSystemTime(t0 + 121_000)
     socket.flushPlays()
     playFor('p9', 1000, 1060, 125)
     at(1061, [])
-    expect(rows().map(r => r.duration)).toEqual([121, 61])
+    // Tautulli's grouping: the first play was unfinished and this one carries
+    // on from it, so the viewing stays one row (its watched_at the resume).
+    expect(rows()).toMatchObject([{ history_id: `jfs:guid-acct:m-acct:p9:${t0 / 1000}`, duration: 182, watched_at: t0 / 1000 + 1000 }])
+  })
+
+  it('a play that ends earlier in the item than the unfinished one is not a resume', () => {
+    playFor('p9b', 0, 300, 0)
+    at(301, [])
+    playFor('p9b', 1000, 1060, 0) // restarted from the top, stopped sooner
+    at(1061, [])
+    expect(rows().map(r => r.duration)).toEqual([301, 61])
   })
 
   it('keeps two devices playing the same title as two plays', () => {
@@ -419,9 +440,10 @@ describe('played-time accounting (pauses, seeks, reconnects)', () => {
   })
 
   it('keeps two same-day rewatches as two plays', () => {
-    playFor('p10', 0, 120, 0)
+    const short = { ...movie, Id: 'm-short', RunTimeTicks: 130 * 10_000_000 }
+    playFor('p10', 0, 120, 0, { item: short })
     at(121, [])
-    playFor('p10', 7200, 7320, 0)
+    playFor('p10', 7200, 7320, 0, { item: short })
     at(7321, [])
     expect(rows().map(r => r.watched_at - t0 / 1000)).toEqual([0, 7200])
   })
@@ -434,5 +456,29 @@ describe('played-time accounting (pauses, seeks, reconnects)', () => {
     playFor('p11', 0, 120, 0)
     at(121, [])
     expect(rows().map(r => r.origin)).toEqual(['plugin'])
+  })
+})
+
+describe('minimum play length', () => {
+  const movie = { Id: 'm-min', Name: 'Ronin', Type: 'Movie', RunTimeTicks: 2000 * 10_000_000 }
+  const obs = (positionSec) => ({
+    Id: 'min', UserId: 'guid-min', UserName: 'kaleb', NowPlayingItem: movie,
+    PlayState: { PositionTicks: positionSec * 10_000_000, IsPaused: false },
+  })
+
+  it('drops plays under the shared 120 s minimum (Tautulli’s default) and keeps longer ones', () => {
+    db.prepare("DELETE FROM watch_history").run()
+    db.seedJellyfinUser('jf_guid-min', 'kaleb', null)
+    expect(userData.MIN_PLAY_SECONDS).toBe(120)
+    const t0 = Math.floor(Date.now() / 1000) * 1000
+    const run = (from, to) => {
+      for (let t = from; t <= to; t += 10) { vi.setSystemTime(t0 + t * 1000); socket.handleSessions([obs(t - from)]) }
+      vi.setSystemTime(t0 + (to + 1) * 1000)
+      socket.handleSessions([])
+    }
+    run(0, 100)
+    expect(db.prepare("SELECT COUNT(*) AS c FROM watch_history").get().c).toBe(0)
+    run(1000, 1200)
+    expect(db.prepare("SELECT duration FROM watch_history").all()).toEqual([{ duration: 201 }])
   })
 })

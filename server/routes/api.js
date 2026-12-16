@@ -12,6 +12,7 @@ const tmdbService = require('../services/tmdb');
 const tmdbIntegration = require('../services/tmdbIntegration');
 const tautulliService = require('../services/tautulli');
 const jellyfinService = require('../services/jellyfin');
+const historyIdentity = require('../services/historyIdentity');
 const overseerrService = require('../services/overseerr');
 const reviewFeed = require('../services/reviewFeed');
 const reviewCardCache = require('../services/reviewCardCache');
@@ -4074,20 +4075,23 @@ router.get('/history', async (req, res) => {
   });
 
   // Enrich each item (and, for grouped shows, each child episode) with TMDB ids,
-  // the requester's own review, avatar, and a proxied poster.
+  // the requester's own review, avatar, and a proxied poster. Identity resolves
+  // through the archive too, so a title removed from (or re-added to) the
+  // library stays reviewable from its history rows.
+  const eligibility = new Map(); // identity → canReview, per request
   const enrich = (item) => {
-    const libItem = db.getLibraryItemByKey(item.ratingKey);
-    const parentLib = item.grandparentRatingKey ? db.getLibraryItemByKey(item.grandparentRatingKey) : null;
-    const effectiveLib = libItem || parentLib;
+    const ent = historyIdentity.resolveEntity(item.ratingKey)
+      || (item.grandparentRatingKey ? historyIdentity.resolveEntity(item.grandparentRatingKey) : null);
+    const effectiveLib = ent?.item || null;
     const tmdbId = effectiveLib?.tmdbId || null;
-    // Reviews apply to any matched library item. Items with a TMDB id are keyed by
-    // it; items without one (e.g. YouTube/abridged content) fall back to the Plex
+    // Reviews apply to any identified title. Items with a TMDB id are keyed by
+    // it; items without one (e.g. YouTube/abridged content) fall back to the
     // rating_key so they can still be reviewed.
     const mediaTypeForReview = effectiveLib
       ? (effectiveLib.type === 'show' ? 'tv' : 'movie')
       : null;
     const reviewTmdbId = tmdbId ? Number(tmdbId) : null;
-    const reviewRatingKey = effectiveLib?.ratingKey || null;
+    const reviewRatingKey = ent?.ratingKey || null;
 
     // A row is "own" when it belongs to the requesting user. Reviews and review
     // controls only ever apply to your own watched content — admins never see or
@@ -4098,6 +4102,20 @@ router.get('/history', async (req, res) => {
     if (isOwnWatch && mediaTypeForReview) {
       if (reviewTmdbId) review = db.getReview(userId, mediaTypeForReview, reviewTmdbId);
       else if (reviewRatingKey) review = db.getReviewByRatingKey(userId, reviewRatingKey);
+    }
+
+    // Eligibility is per title, not per row: a short or 0% fragment of a title
+    // the user finished elsewhere in their history is still reviewable.
+    const historyType = item.mediaType === 'episode' ? 'tv' : 'movie';
+    const entityKey = historyIdentity.entityKeyOf(item);
+    let canReview = false;
+    if (isOwnWatch) {
+      const idKey = reviewTmdbId ? `${mediaTypeForReview}:t:${reviewTmdbId}` : `${historyType}:k:${reviewRatingKey || entityKey}`;
+      if (!eligibility.has(idKey)) {
+        eligibility.set(idKey, historyIdentity.hasWatchedInHistory(userId, mediaTypeForReview || historyType,
+          reviewTmdbId ? { tmdbId: reviewTmdbId } : { ratingKey: reviewRatingKey || entityKey }));
+      }
+      canReview = !!review || eligibility.get(idKey);
     }
 
     // Tautulli user_thumb is typically an absolute avatar URL; Plex /library/
@@ -4118,6 +4136,11 @@ router.get('/history', async (req, res) => {
       reviewRatingKey,
       contentRating: effectiveLib?.contentRating || null,
       isOwnWatch,
+      canReview,
+      // No identity at all: the review modal offers a TMDB search to link it —
+      // only for a title the user watched enough to review once it's linked.
+      matchable: canReview && !ent && !!entityKey,
+      matchKey: canReview && !ent ? entityKey : null,
       userAvatarUrl,
       review: review ? {
         id: review.id,
@@ -4134,6 +4157,31 @@ router.get('/history', async (req, res) => {
   const items = result.items.map(enrich);
 
   res.json({ ...result, items });
+});
+
+// POST /api/history/match — link a history title the server couldn't identify
+// (removed from the library before its identity was archived) to a TMDB title.
+router.post('/history/match', async (req, res) => {
+  if (!req.session?.plexUser) return res.status(401).json({ error: 'Not authenticated' });
+  const userId = String(req.session.plexUser.id);
+  const isAdmin = !!(req.session.isAdmin || req.session.isPlexAdminUser) || db.getPrivilegedUserIds().includes(userId);
+  const { ratingKey, mediaType, tmdbId } = req.body || {};
+  if (typeof ratingKey !== 'string' || !ratingKey || ratingKey.length > 200) {
+    return res.status(400).json({ error: 'ratingKey is required' });
+  }
+  try {
+    const ent = await historyIdentity.matchManually({ userId, isAdmin, ratingKey, mediaType, tmdbId });
+    res.json({
+      tmdbId: ent?.item?.tmdbId ? Number(ent.item.tmdbId) : null,
+      reviewMediaType: ent?.item ? (ent.item.type === 'show' ? 'tv' : 'movie') : mediaType,
+      reviewRatingKey: ent?.ratingKey || null,
+      title: ent?.item?.title || null,
+      year: ent?.item?.year || null,
+    });
+  } catch (err) {
+    if (err instanceof historyIdentity.MatchError) return res.status(err.status).json({ error: err.message });
+    res.status(500).json({ error: 'Match failed' });
+  }
 });
 
 // GET /api/history/users — users present in cached history (admin only)
@@ -4240,19 +4288,21 @@ router.post('/reviews', async (req, res) => {
   // You may only review content you have actually watched. Resolve the library
   // item on each server — by TMDB id, or by rating_key for items with no TMDB
   // match — then confirm a watch: Plex items against the user's own Tautulli
-  // history, Jellyfin items against the mirrored played state in user_watched.
-  // Enforced here so it can't be bypassed via the API.
+  // history, Jellyfin items against the mirrored played state in user_watched,
+  // and any title (including one since removed from the library) against the
+  // user's own cached watch history. Enforced here so it can't be bypassed.
   let libPlex = null, libJf = null;
+  let resolvedKey = null; // rating_key identity of a review with no TMDB id
   if (tmdbId != null) {
     libPlex = db.getLibraryItemByTmdbId(Number(tmdbId), mediaType, 'plex') || null;
     libJf = db.getLibraryItemByTmdbId(Number(tmdbId), mediaType, 'jellyfin') || null;
   } else {
-    const byKey = db.getLibraryItemByKey(String(ratingKey));
-    if (byKey?.source === 'jellyfin') libJf = byKey;
-    else if (byKey) libPlex = byKey;
-  }
-  if (!libPlex && !libJf) {
-    return res.status(403).json({ error: 'You can only review content you have watched' });
+    const ent = historyIdentity.resolveEntity(String(ratingKey));
+    if (ent?.live) {
+      if (ent.item.source === 'jellyfin') libJf = ent.item;
+      else libPlex = ent.item;
+    }
+    resolvedKey = ent?.ratingKey || null;
   }
   // getLibraryItemByTmdbId returns a raw row (rating_key); getLibraryItemByKey
   // returns a mapped item (ratingKey).
@@ -4270,9 +4320,13 @@ router.post('/reviews', async (req, res) => {
     if (!hasWatched && libPlex && dbWatched.has(keyOf(libPlex))) hasWatched = true;
   }
   if (!hasWatched) {
+    hasWatched = historyIdentity.hasWatchedInHistory(userId, mediaType,
+      tmdbId != null ? { tmdbId: Number(tmdbId) } : { ratingKey: resolvedKey });
+  }
+  if (!hasWatched || (tmdbId == null && !resolvedKey)) {
     return res.status(403).json({ error: 'You can only review content you have watched' });
   }
-  const libRatingKey = keyOf(libPlex || libJf);
+  const libRatingKey = (libPlex || libJf) ? keyOf(libPlex || libJf) : resolvedKey;
 
   db.createReview({
     userId,
