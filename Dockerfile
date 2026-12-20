@@ -3,7 +3,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Stage 1 — build the React frontend with Vite
 # ──────────────────────────────────────────────────────────────────────────────
-FROM node:26.7.0-alpine AS frontend
+FROM node:26.15.1-alpine AS frontend
 WORKDIR /build
 
 # Install frontend deps (incl. devDeps — vite is a devDep)
@@ -28,7 +28,7 @@ RUN npm run build
 # These paths are preserved from the v1.x layout so existing
 # `-v ./data:/app/data` Docker Compose volumes upgrade in place.
 # ──────────────────────────────────────────────────────────────────────────────
-FROM node:26.7.0-alpine
+FROM node:26.15.1-alpine
 WORKDIR /app
 
 # Release version, passed by CI from the git tag (.git isn't in the image).
