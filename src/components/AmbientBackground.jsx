@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react'
 import { useTheme } from '../context/ThemeContext'
 import { readAccent, paletteFor } from './ambient/palette'
 import createRunner from './ambient/runner'
+import { alignAmbientMotion } from './ambient/clock'
 
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
 
@@ -14,6 +15,11 @@ function mountCanvas(host) {
   return canvas
 }
 
+// The WebGL curtain brings its own vignette and grain, so their CSS layers go
+function markRenderer(host, gl) {
+  host.toggleAttribute('data-gl', !!gl)
+}
+
 function startOnMainThread(host, init) {
   const canvas = mountCanvas(host)
   const runner = createRunner(canvas, {
@@ -23,6 +29,7 @@ function startOnMainThread(host, init) {
   runner.setState(init.state)
   runner.resize(init.width, init.height)
   runner.setPalette(init.palette)
+  markRenderer(host, runner.gl)
   return { ...runner, stop() { runner.stop(); canvas.remove() } }
 }
 
@@ -51,6 +58,7 @@ function startCurtain(host, init) {
     }
     try {
       worker = new Worker(new URL('./ambient/curtain.worker.js', import.meta.url), { type: 'module' })
+      worker.onmessage = ({ data }) => { if (data.type === 'ready') markRenderer(host, data.gl) }
       // A worker that fails to load (no module worker support, a blocked
       // script) reports here. Its canvas is spent, so start over on a new one.
       worker.onerror = (e) => {
@@ -77,10 +85,10 @@ function startCurtain(host, init) {
 }
 
 // Fixed full-viewport ambient layer behind the app: a velvet stage curtain in
-// the theme's colours (see ./ambient/curtain, driven by ./ambient/runner).
+// the theme's colours (see ./ambient/curtainGL, driven by ./ambient/runner).
 // This component only wires the browser to it: viewport size, the accent,
 // and when to pause (hidden tab, modal open, reduced motion).
-// z-index -1, pointer-events none. Grain and vignette live in CSS
+// z-index -1, pointer-events none. Without WebGL, grain and vignette are CSS
 // (.ambient-bg::after / ::before).
 export default function AmbientBackground() {
   const hostRef = useRef(null)
@@ -119,7 +127,11 @@ export default function AmbientBackground() {
         curtain.resize(window.innerWidth, window.innerHeight)
       })
     }
-    const onState = () => curtain.setState(readState())
+    const onState = () => {
+      curtain.setState(readState())
+      alignAmbientMotion()
+    }
+    alignAmbientMotion()
     const modalWatch = new MutationObserver(onState)
     modalWatch.observe(root, { attributes: true, attributeFilter: ['data-modal-open'] })
 

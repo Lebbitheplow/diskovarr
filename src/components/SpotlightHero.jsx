@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useReducer } from 'rea
 import { useTranslation } from 'react-i18next'
 import { posterUrl } from '../utils/media'
 import useCastPlayer from '../hooks/useCastPlayer'
+import { alignAmbientMotion } from './ambient/clock'
 
 // Slide art known to have loaded this session. Shared by every spotlight (Home
 // and Explore) and kept across remounts, so art already seen shows at once
@@ -147,6 +148,11 @@ export default function SpotlightHero({
     io.observe(el)
     return () => io.disconnect()
   }, [mounted])
+
+  // Zoom, beam and pager fill start or resume on each of these
+  useEffect(() => {
+    if (mounted) alignAmbientMotion()
+  }, [mounted, current, halted, covered, offscreen])
 
   const go = useCallback((i) => {
     setActive(i)

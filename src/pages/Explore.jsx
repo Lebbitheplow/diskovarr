@@ -18,6 +18,8 @@ import { capturePositions, restorePositions } from '../utils/listRestore'
 
 const MATURE_RATINGS = new Set(['r', 'tv-ma', 'nc-17', 'x', 'nr'])
 
+const genreLink = (genre) => `/search?genre=${encodeURIComponent(genre)}`
+
 export default function Explore() {
   const { t } = useTranslation()
   const { error: toastError, success: toastSuccess, withAction: toastUndo } = useToast()
@@ -456,7 +458,7 @@ export default function Explore() {
               <div className="section-header">
                 <h2 className="section-title">{t('Browse by Genre')}</h2>
               </div>
-              <GenreTiles linkFor={(genre) => `/search?genre=${encodeURIComponent(genre)}`} />
+              <GenreTiles linkFor={genreLink} />
             </section>
 
             {(filteredRecommendations?.trendingMovies?.length || 0) >= 8 && (
