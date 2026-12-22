@@ -1,5 +1,6 @@
 import { seeded, makeCanvas } from './palette'
 
+// The 2D-canvas curtain, used where ./curtainGL.js can't run.
 // Stage curtain: velvet folds in the theme's velvet tone, pre-shaded once
 // (diffuse light, velvet sheen on the fold flanks, darker troughs), then
 // warped every frame through a grid of tiles: a slow ripple travels across
@@ -10,25 +11,32 @@ import { seeded, makeCanvas } from './palette'
 // the output canvas at this scale too and lets CSS stretch it to the viewport.
 export const RENDER_SCALE = 0.5
 
+// Side margin in sprite px so the warp never shows an edge
+export const MARGIN = 18
+
+// Ripples in sprite px (half the page px). Two waves travelling in opposite
+// directions at unrelated speeds, so the motion never visibly repeats.
+export const WAVES = [
+  { amp: 5.5, lam: 260, period: 7500, dir: 1, ph: 0, tilt: 1.1 },
+  { amp: 2.8, lam: 150, period: 13500, dir: -1, ph: 1.7, tilt: -0.8 },
+]
+
+// Several cosine components at unrelated wavelengths give irregular folds
+const rnd = seeded(11)
+export const FOLDS = [
+  { lam: 118, amp: 1.0 }, { lam: 67, amp: 0.45 },
+  { lam: 205, amp: 0.7 }, { lam: 39, amp: 0.14 },
+].map(c => ({ ...c, ph: rnd() * Math.PI * 2, drift: (rnd() - 0.5) * 1.2 }))
+
 export default function createCurtain(pal, { ambient = 0.16, spot = 0.34 } = {}) {
   const S = RENDER_SCALE
-  const M = 18           // side margin in sprite px so the warp never shows an edge
+  const M = MARGIN
   let COLS = 16, ROWS = 64
-  // Ripples in sprite px (half the page px). Two waves travelling in opposite
-  // directions at unrelated speeds, so the motion never visibly repeats.
-  const WAVES = [
-    { amp: 5.5, lam: 260, period: 7500, dir: 1, ph: 0, tilt: 1.1 },
-    { amp: 2.8, lam: 150, period: 13500, dir: -1, ph: 1.7, tilt: -0.8 },
-  ].map(v => ({ ...v, k: (2 * Math.PI) / v.lam, w: (2 * Math.PI) / v.period }))
+  const waves = WAVES.map(v => ({ ...v, k: (2 * Math.PI) / v.lam, w: (2 * Math.PI) / v.period }))
   let w = 0, h = 0, W = 0, H = 0
   let sprite, sway, spotLayer, sctx, pctx, fade
 
-  // Several cosine components at unrelated wavelengths give irregular folds
-  const rnd = seeded(11)
-  const comps = [
-    { lam: 118, amp: 1.0 }, { lam: 67, amp: 0.45 },
-    { lam: 205, amp: 0.7 }, { lam: 39, amp: 0.14 },
-  ].map(c => ({ ...c, ph: rnd() * Math.PI * 2, drift: (rnd() - 0.5) * 1.2 }))
+  const comps = FOLDS
   const ampSum = comps.reduce((s, c) => s + c.amp, 0)
   const slopeMax = comps.reduce((s, c) => s + c.amp * (2 * Math.PI / c.lam), 0)
 
@@ -105,7 +113,7 @@ export default function createCurtain(pal, { ambient = 0.16, spot = 0.34 } = {})
         for (let i = 0; i <= COLS; i++) {
           const sx = i * cw
           let dx = drift
-          if (!still) for (const v of WAVES) dx += v.amp * reach * Math.sin(v.k * sx - v.dir * v.w * t + v.ph + v.tilt * yn)
+          if (!still) for (const v of waves) dx += v.amp * reach * Math.sin(v.k * sx - v.dir * v.w * t + v.ph + v.tilt * yn)
           xs[i] = sx - M + dx
         }
         // Tiles are drawn opaque with a hairline of overlap so no gaps show

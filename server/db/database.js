@@ -1634,6 +1634,11 @@ function getLibraryItemByKeyFor(ratingKey, access) {
   return r ? rowToItem(r) : null;
 }
 
+// Start time (epoch seconds) of a user's newest play in the watch history, 0 for none
+function getLastPlayAt(userId) {
+  return db.prepare('SELECT MAX(watched_at) AS at FROM watch_history WHERE user_id = ?').get(String(userId))?.at || 0;
+}
+
 // ── User watched ──────────────────────────────────────────────────────────────
 
 const stmtReplaceWatched = db.prepare(
@@ -2511,6 +2516,12 @@ function getTmdbCache(tmdbId, mediaType) {
   try { return JSON.parse(row.data); } catch { return null; }
 }
 
+// Whether getTmdbCache would answer, without reading and parsing the title
+function hasTmdbCache(tmdbId, mediaType) {
+  return !!db.prepare('SELECT 1 FROM tmdb_cache WHERE tmdb_id = ? AND media_type = ? AND fetched_at >= ?')
+    .get(Number(tmdbId), mediaType, Math.floor(Date.now() / 1000) - TMDB_CACHE_TTL);
+}
+
 // The genre index rows for a title are rewritten with its cache row. A
 // savepoint (not BEGIN) so callers already inside a transaction are fine.
 function setTmdbCache(tmdbId, mediaType, data) {
@@ -2536,44 +2547,11 @@ function setTmdbCache(tmdbId, mediaType, data) {
   }
 }
 
-// Cached titles carrying `genreName`, most popular first. `originalLanguage`
-// narrows to that TMDB language code; titles cached without one never match
-// it (as before, when the caller compared the field in JS).
-function getItemsByGenre(mediaType, genreName, { originalLanguage = null } = {}) {
-  const rows = originalLanguage
-    ? db.prepare(`
-        SELECT c.data FROM tmdb_cache_genres g
-        JOIN tmdb_cache c ON c.tmdb_id = g.tmdb_id AND c.media_type = g.media_type
-        WHERE g.genre = ? AND g.media_type = ? AND g.original_language = ?
-      `).all(genreName, mediaType, originalLanguage)
-    : db.prepare(`
-        SELECT c.data FROM tmdb_cache_genres g
-        JOIN tmdb_cache c ON c.tmdb_id = g.tmdb_id AND c.media_type = g.media_type
-        WHERE g.genre = ? AND g.media_type = ?
-      `).all(genreName, mediaType);
-  const items = [];
-  for (const r of rows) {
-    try { items.push(JSON.parse(r.data)); } catch { /* skip corrupt */ }
-  }
-  items.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
-  return items;
-}
-
 function deleteTmdbCache(tmdbId, mediaType) {
   db.prepare('DELETE FROM tmdb_cache WHERE tmdb_id = ? AND media_type = ?')
     .run(Number(tmdbId), mediaType);
   db.prepare('DELETE FROM tmdb_cache_genres WHERE tmdb_id = ? AND media_type = ?')
     .run(Number(tmdbId), mediaType);
-}
-
-function getAllTmdbCacheItems() {
-  const rows = db.prepare('SELECT data FROM tmdb_cache').all();
-  if (!rows || !rows.length) return [];
-  const items = [];
-  for (const row of rows) {
-    try { items.push(JSON.parse(row.data)); } catch { /* skip corrupt */ }
-  }
-  return items;
 }
 
 // ── Library TMDB IDs ──────────────────────────────────────────────────────────
@@ -5066,7 +5044,7 @@ module.exports = {
   getAdminWatchlistMode, setAdminWatchlistMode,
   getOwnerUserId, setOwnerUserId,
   getSetting, setSetting, getConnectionSettings, isDiscoverEnabled, hasTmdbKey,
-  getTmdbCache, setTmdbCache, deleteTmdbCache, getAllTmdbCacheItems, getItemsByGenre,
+  getTmdbCache, hasTmdbCache, setTmdbCache, deleteTmdbCache, getLastPlayAt,
   getLibraryTmdbKeys, getLibraryTitleYearSet, libraryMediaType,
   addDiscoverRequest, setRequestOriginList, getRequestedTmdbIds, getAllRequestedTmdbIds, getRecentRequests, getRequestedSeasonRows,
   addExploreDismissal, getExploreDismissedIds, getUserExploreDismissalRows, removeExploreDismissal,
@@ -5135,7 +5113,6 @@ module.exports = {
   prepare: (sql) => db.prepare(sql),
   // Online backup: VACUUM INTO writes a compact, consistent snapshot without
   // blocking readers. The destination must not already exist.
-  backupTo: (destPath) => db.exec(`VACUUM INTO '${String(destPath).replace(/'/g, "''")}'`),
   close: () => db.close(),
   // Runtime data location (DISKOVARR_DATA_DIR or server/data)
   dataDir, dataPath,

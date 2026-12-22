@@ -24,6 +24,7 @@ const monitorMatcher = require('../services/monitorMatcher');
 const monitorNotifier = require('../services/monitorNotifier');
 const { enqueueForUser } = require('../services/notificationAgents');
 const searchCandidates = require('../services/searchCandidates');
+const dbWorker = require('../services/dbWorker');
 const seasonAvailability = require('../services/seasonAvailability');
 const posterUpstream = require('../services/posterUpstream');
 const { fetchImage, ImageFetchError } = require('../services/imageFetch');
@@ -1501,9 +1502,9 @@ router.get('/search', async (req, res) => {
       let poolPending = [];
       if (isGenreSearch) {
         const startedAt = Date.now();
-        const langOpt = { originalLanguage: userLanguage };
-        const cachedMovies = db.getItemsByGenre('movie', genre, langOpt);
-        const cachedTV = db.getItemsByGenre('tv', genre, langOpt);
+        // On the worker: a big genre is tens of thousands of cached titles
+        const { movies: cachedMovies, tv: cachedTV } =
+          await dbWorker.run('genreTitles', { genre, originalLanguage: userLanguage });
 
         if (cachedMovies.length > 0 || cachedTV.length > 0) {
           externalResults = [...cachedMovies, ...cachedTV];
@@ -1847,57 +1848,11 @@ router.get('/search/similar', async (req, res) => {
       return res.json({ sourceTitle: null, similar: [] });
     }
 
-    const sourceGenres = new Set(sourceCached.genres || []);
-    const sourceCast = new Set(sourceCached.cast || []);
-    const sourceDirectors = new Set(sourceCached.directors || []);
-    const sourceStudio = sourceCached.studio ? new Set(sourceCached.studio.split(',').map(s => s.trim())) : new Set();
-    const sourceKeywords = sourceCached.keywords || [];
+    // Scores every cached title (both movies and TV) by metadata overlap
+    const candidates = await dbWorker.run('similarTitles', { source: sourceCached, tmdbId: numericTmdbId, type });
 
-    // Get all cached TMDB items (both movie and TV)
-    const allCached = db.getAllTmdbCacheItems();
-
-    // Score each candidate by overlap
-    const FALLBACK_THRESHOLD = 12; // raised from 5: 2 genres alone (6 pts) no longer qualifies
-    const sourceIsKidsTV = (sourceCached.genreIds || []).includes(10762);
-    const scored = [];
-    for (const item of allCached) {
-      if (item.tmdbId === numericTmdbId) continue;
-      let score = 0;
-
-      for (const g of (item.genres || [])) if (sourceGenres.has(g)) score += 3;
-
-      // Limit cast to top 5 to avoid minor-role contamination
-      for (const a of (item.cast || []).slice(0, 5)) if (sourceCast.has(a)) score += 5;
-
-      for (const d of (item.directors || [])) if (sourceDirectors.has(d)) score += 8;
-      if (item.studio) {
-        for (const s of item.studio.split(',').map(x => x.trim())) {
-          if (sourceStudio.has(s)) score += 4;
-        }
-      }
-      for (const kw of (item.keywords || [])) {
-        if (sourceKeywords.includes(kw)) score += 2;
-      }
-
-      // Same media type bonus
-      if (item.mediaType === type) score += 3;
-
-      // Heavy penalty for kids/adult mismatch
-      const itemIsKidsTV = (item.genreIds || []).includes(10762);
-      if (itemIsKidsTV !== sourceIsKidsTV) score -= 20;
-
-      if (score < FALLBACK_THRESHOLD) continue;
-      scored.push({ ...item, score, _popularity: item.popularity || 0 });
-    }
-
-    scored.sort((a, b) => b.score - a.score || b._popularity - a._popularity);
-
-    const results = scored
-      .slice(0, 20)
-      .map(item => {
-        delete item.score;
-        return buildResult(item);
-      })
+    const results = candidates
+      .map(buildResult)
       .filter(Boolean)
       .filter(item => !dismissedKeys.has(item.ratingKey))
       .map(item => {
@@ -3871,6 +3826,18 @@ router.post('/monitors/quick', requireAuth, (req, res) => {
   res.json(monitor);
 });
 
+// Distinct TMDB keywords for the autocomplete below. Collecting them reads the
+// whole TMDB cache, so the list is kept for a while rather than per keystroke.
+const KEYWORD_VOCABULARY_TTL_MS = 60 * 60 * 1000;
+let _keywordVocabulary = { list: null, at: 0 };
+async function getKeywordVocabulary() {
+  if (_keywordVocabulary.list && Date.now() - _keywordVocabulary.at < KEYWORD_VOCABULARY_TTL_MS) return _keywordVocabulary.list;
+  const list = await dbWorker.run('keywordVocabulary');
+  // An empty cache (fresh install) is about to fill: look again next time
+  _keywordVocabulary = { list: list.length ? list : null, at: Date.now() };
+  return list;
+}
+
 // GET /api/monitors/criteria/suggest — autocomplete for criterion values
 router.get('/monitors/criteria/suggest', requireAuth, async (req, res) => {
   try {
@@ -3952,16 +3919,9 @@ router.get('/monitors/criteria/suggest', requireAuth, async (req, res) => {
 
     // Keyword: search TMDB cache
     if (type === 'keyword' && query) {
-      const items = db.getAllTmdbCacheItems();
-      const set = new Set();
-      for (const item of items) {
-        if (item.keywords && Array.isArray(item.keywords)) {
-          for (const kw of item.keywords) {
-            if (kw && kw.toLowerCase().includes(query.toLowerCase())) set.add(kw);
-          }
-        }
-      }
-      return res.json({ values: [...set].sort().slice(0, maxLimit) });
+      const ql = query.toLowerCase();
+      const matches = (await getKeywordVocabulary()).filter(kw => kw.toLowerCase().includes(ql));
+      return res.json({ values: matches.slice(0, maxLimit) });
     }
 
     res.json({ values: [] });

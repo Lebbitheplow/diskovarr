@@ -9,6 +9,9 @@ const C = require('./recommend/constants');
 const affinity = require('./recommend/affinity');
 
 const CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours
+// Background warm-up: a pool this old is rebuilt before it can expire under a
+// visitor. Younger ones are rebuilt only when the user has watched something since.
+const WARM_AFTER = CACHE_TTL - 60 * 60 * 1000;
 const CANDIDATES_TTL = 8 * 60 * 60 * 1000; // 8 hours for shared candidate pool
 const POOL_SIZES = { topPicks: 300, movies: 400, tvShows: 300, anime: 150 };
 
@@ -53,11 +56,14 @@ function makeRestrictedCheck(access, allowedTmdbKeys, allowedTitleYears) {
 // the libraryAccess fingerprint the pools were built for (their in-library
 // exclusion only counts titles that user may access); a different one is stale.
 const discoverCache = new Map();
+// userId -> start time of their newest play when the pool was built
+const builtForPlay = new Map();
 // Track in-progress background rebuilds to avoid duplicates
 const rebuildInProgress = new Set();
 
 // The persisted copy (discover_pool_cache) keeps the fingerprint inside its pools JSON.
 function savePools(userId, pools, builtAt, accessFp) {
+  builtForPlay.set(String(userId), db.getLastPlayAt(userId));
   discoverCache.set(String(userId), { pools, builtAt, accessFp });
   db.setDiscoverPool(String(userId), { ...pools, accessFp }, builtAt);
 }
@@ -67,6 +73,28 @@ function loadSavedPools(userId) {
   if (!saved?.pools || !saved.builtAt) return null;
   const { accessFp = null, ...pools } = saved.pools;
   return { pools, builtAt: saved.builtAt, accessFp };
+}
+
+// A fully cached batch never waits on the network, so without this a build
+// holds the event loop from start to finish.
+const yieldToRequests = () => new Promise(resolve => setImmediate(resolve));
+
+// Whether the background warm-up should rebuild a user's pool. Dismissals,
+// ratings, reviews and the like already reset it (invalidateUserCache), so what's
+// left to notice is a new play, a change of access, and age.
+function needsWarming(userId, access) {
+  const key = String(userId);
+  let entry = discoverCache.get(key);
+  if (!entry) {
+    entry = loadSavedPools(key);
+    if (entry) discoverCache.set(key, entry);
+  }
+  if (!entry || !entry.pools.topPicks) return true;
+  if (entry.accessFp !== libraryAccess.fingerprint(access)) return true;
+  if (Date.now() - entry.builtAt > WARM_AFTER) return true;
+  const lastPlay = db.getLastPlayAt(key);
+  // After a restart, plays since the build stand in for the remembered one
+  return builtForPlay.has(key) ? lastPlay !== builtForPlay.get(key) : lastPlay * 1000 > entry.builtAt;
 }
 
 function invalidateUserCache(userId) {
@@ -430,7 +458,7 @@ async function fetchSharedCandidates(opts = {}) {
   for (let i = 0; i < idList.length; i += BATCH) {
     const batch = idList.slice(i, i + BATCH);
     // Check which items are already in tmdb_cache before fetching
-    const hadUncached = batch.some(({ tmdbId, mediaType }) => !db.getTmdbCache(tmdbId, mediaType));
+    const hadUncached = batch.some(({ tmdbId, mediaType }) => !db.hasTmdbCache(tmdbId, mediaType));
     const results = await Promise.all(batch.map(({ tmdbId, mediaType }) =>
       tmdbService.getItemDetails(tmdbId, mediaType)
     ));
@@ -442,6 +470,8 @@ async function fetchSharedCandidates(opts = {}) {
     // Only rate-limit delay when we actually made API calls
     if (hadUncached && i + BATCH < idList.length) {
       await new Promise(r => setTimeout(r, 80));
+    } else {
+      await yieldToRequests();
     }
   }
 
@@ -684,7 +714,7 @@ async function buildDiscoverPools(userId, userToken, access) {
   const BATCH = 15;
   for (let i = 0; i < perUserCandidates.length; i += BATCH) {
     const batch = perUserCandidates.slice(i, i + BATCH);
-    const hadUncached = batch.some(({ tmdbId, mediaType }) => !db.getTmdbCache(tmdbId, mediaType));
+    const hadUncached = batch.some(({ tmdbId, mediaType }) => !db.hasTmdbCache(tmdbId, mediaType));
     const batchResults = await Promise.all(batch.map(({ tmdbId, mediaType }) =>
       tmdbService.getItemDetails(tmdbId, mediaType)
     ));
@@ -696,6 +726,8 @@ async function buildDiscoverPools(userId, userToken, access) {
     }));
     if (hadUncached && i + BATCH < perUserCandidates.length) {
       await new Promise(r => setTimeout(r, 80));
+    } else {
+      await yieldToRequests();
     }
   }
 
@@ -913,14 +945,14 @@ async function getDiscoverRecommendations(userId, userToken, opts = {}) {
   const libraryTitleYears = db.getLibraryTitleYearSet(null, access);
   const isRestricted = makeRestrictedCheck(access, libraryTmdbKeys, libraryTitleYears);
   const restrictedFlag = (item) => (isRestricted(item) ? { restricted: true } : {});
-  // A pool built for other access can hold titles the user now has (a share
-  // added, enforcement turned off): drop them until the rebuild lands, or
-  // they'd show as requestable. Pools built for this access already exclude them.
-  const isOwned = otherAccess ? makeInLibraryCheck(libraryTmdbKeys, libraryTitleYears) : null;
+  // A pool can hold titles the user has gained since it was built (a new
+  // arrival, a share added, enforcement turned off): drop them until the next
+  // rebuild, or they'd show as requestable.
+  const isOwned = makeInLibraryCheck(libraryTmdbKeys, libraryTitleYears);
 
   function filterAndMark(items) {
     return items
-      .filter(item => !isOwned || !isOwned(item.tmdbId, item.mediaType, item.title, item.year))
+      .filter(item => !isOwned(item.tmdbId, item.mediaType, item.title, item.year))
       .filter(item => !dismissedIds.has(`${item.tmdbId}:${item.mediaType}`))
       .filter(item => mature || !item.adult)
       .filter(item => !hideRequested || !requestedIds.has(`${item.tmdbId}:${item.mediaType}`))
@@ -1000,8 +1032,10 @@ async function refreshSharedCandidatePools() {
 }
 
 /**
- * Re-score shared candidates for every known user and update their discover_pool_cache.
+ * Keep every known user's discover_pool_cache ready to serve.
  * Mirrors recommender.warmAllUserCaches() — called by the 28-min background job in server.js.
+ * A build parses thousands of cached titles and asks TMDB for hundreds of lists, so a
+ * pool is left alone while it is still good (needsWarming).
  * Each user's pools are built for their own library access, resolved from the user id.
  */
 async function warmAllUserDiscoverCaches() {
@@ -1015,8 +1049,10 @@ async function warmAllUserDiscoverCaches() {
   if (!allUsers.length) return;
   console.log(`[discoverRec] warmAllUserDiscoverCaches: ${allUsers.length} user(s)`);
   for (const { user_id, plex_token } of allUsers) {
+    await yieldToRequests(); // checking a pool may load it from the DB
     const access = libraryAccess.forUser(user_id);
     if (seesNothing(access)) continue; // no snapshot yet / share removed — built on their next visit
+    if (!needsWarming(user_id, access)) continue;
     try {
       const pools = await buildDiscoverPools(user_id, plex_token, access);
       savePools(user_id, pools, Date.now(), libraryAccess.fingerprint(access));

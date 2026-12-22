@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from 'react'
+import React, { useState, useCallback, useEffect, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   recommendationsApi,
@@ -19,6 +19,7 @@ import { useToast } from '../context/ToastContext'
 import { useAuth } from '../context/AuthContext'
 import { useTranslation } from 'react-i18next'
 import { withViewTransition } from '../utils/viewTransition'
+import useStableCallback from '../hooks/useStableCallback'
 import { capturePositions, restorePositions } from '../utils/listRestore'
 
 const MATURE_RATINGS = new Set(['r', 'tv-ma', 'nc-17', 'x', 'nr'])
@@ -35,6 +36,19 @@ function setMatureEnabled(checked) {
     body: JSON.stringify({ show_mature: checked }),
   }).catch(() => {})
 }
+
+const isMature = (item) => !!item.contentRating && MATURE_RATINGS.has(item.contentRating.toLowerCase())
+
+// The rows a shelf shows, tagged with the media type its cards open as
+const shelf = (items, showMature, mediaTypeOf) => (items || [])
+  .filter(item => showMature || !isMature(item))
+  .map(item => ({ ...item, mediaType: mediaTypeOf(item) }))
+
+const asMovie = () => 'movie'
+const asTv = () => 'tv'
+const asAnime = (item) => (item.isAnime ? 'anime' : 'movie')
+
+const genreLink = (genre) => `/discover?genre=${encodeURIComponent(genre)}`
 
 export default function Home() {
   const { t } = useTranslation()
@@ -77,9 +91,7 @@ export default function Home() {
     const { data } = await recommendationsApi.getRecommendations()
     if (!data) return null
     if (showMature !== false) return data
-    const filterItems = (items) => items.filter(item => {
-      return !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-    })
+    const filterItems = (items) => items.filter(item => !isMature(item))
     return {
       topPicks: filterItems(data.topPicks || []),
       movies: filterItems(data.movies || []),
@@ -180,7 +192,7 @@ export default function Home() {
     withViewTransition(() => setSelectedItem(item))
   }, [])
 
-  const handleToggleWatchlist = useCallback(async (item) => {
+  const handleToggleWatchlist = useStableCallback(async (item) => {
     const ratingKey = item.ratingKey
     const isInWatchlist = watchlistCache[ratingKey] || false
     try {
@@ -196,12 +208,12 @@ export default function Home() {
     } catch (e) {
       toastError(e.message || t('Watchlist action failed'))
     }
-  }, [watchlistCache, toastSuccess, toastError, t])
+  })
 
   // Dismissing is easy to do by accident, so it is offered back as an undo
   // rather than guarded by a confirm dialog — the restore endpoint already
   // exists, and a prompt on every dismiss punishes deliberate use.
-  const handleDismiss = useCallback(async (item) => {
+  const handleDismiss = useStableCallback(async (item) => {
     const key = item.ratingKey
     const matches = (i) => i.ratingKey === key
     const positions = capturePositions(recommendations, matches)
@@ -228,7 +240,7 @@ export default function Home() {
     } catch (e) {
       toastError(t('Dismiss failed'))
     }
-  }, [recommendations, toastUndo, toastSuccess, toastError, t])
+  })
 
   const handleModalClose = useCallback(() => {
     setSelectedItem(null)
@@ -241,31 +253,28 @@ export default function Home() {
   // These four stripped mature content unconditionally, which meant the
   // "Show mature content" toggle only ever affected the popular shelves below.
   // Gated on matureEnabled now, so the toggle governs every shelf on the page.
-  const showTopPicks = (recommendations?.topPicks || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
+  // Memoised so the cards, which are too, only re-render when their row changes.
+  const heroPicks = useMemo(
+    () => (recommendations?.topPicks || []).filter(item => matureEnabled || !isMature(item)),
+    [recommendations, matureEnabled],
   )
-  const showMovies = (recommendations?.movies || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-  )
-  const showTvShows = (recommendations?.tvShows || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-  )
-  const showAnime = (recommendations?.anime || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-  )
+  const shelves = useMemo(() => ({
+    topPicks: shelf(recommendations?.topPicks, matureEnabled, asMovie),
+    movies: shelf(recommendations?.movies, matureEnabled, asMovie),
+    tvShows: shelf(recommendations?.tvShows, matureEnabled, asTv),
+    anime: shelf(recommendations?.anime, matureEnabled, asAnime),
+  }), [recommendations, matureEnabled])
   // Popular = server-wide "what's trending" stats. Respect the mature toggle (show mature when
   // enabled) so the lists stay populated rather than always stripping R / TV-MA content.
-  const showPopularMovies = (popular?.movies || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-  )
-  const showPopularTvShows = (popular?.tvShows || []).filter(item =>
-    matureEnabled || !item.contentRating || !MATURE_RATINGS.has(item.contentRating.toLowerCase())
-  )
+  const popularShelves = useMemo(() => ({
+    movies: shelf(popular?.movies, matureEnabled, asMovie),
+    tvShows: shelf(popular?.tvShows, matureEnabled, asTv),
+  }), [popular, matureEnabled])
 
   return (
     <>
       <SpotlightHero
-        items={showTopPicks}
+        items={heroPicks}
         loading={loading}
         onOpenModal={handleOpenModal}
         onToggleWatchlist={handleToggleWatchlist}
@@ -333,7 +342,7 @@ export default function Home() {
               <div className="section-header">
                 <h2 className="section-title">{t('Browse by Genre')}</h2>
               </div>
-              <GenreTiles linkFor={(genre) => `/discover?genre=${encodeURIComponent(genre)}`} />
+              <GenreTiles linkFor={genreLink} />
             </section>
 
             {popularLoading && (
@@ -357,17 +366,17 @@ export default function Home() {
           </>
         ) : (
           <>
-            {showTopPicks.length > 0 && (
+            {shelves.topPicks.length > 0 && (
               <section className="section" id="section-top-picks">
                 <div className="section-header">
                   <h2 className="section-title">{t('Top Picks for You')}</h2>
                   <span className="section-badge">{t('Personalized')}</span>
                 </div>
                 <Carousel key={shuffleGen}>
-                  {showTopPicks.map(item => (
+                  {shelves.topPicks.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: 'movie' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
@@ -379,16 +388,16 @@ export default function Home() {
               </section>
             )}
 
-            {showMovies.length > 0 && (
+            {shelves.movies.length > 0 && (
               <section className="section" id="section-movies">
                 <div className="section-header">
                   <h2 className="section-title">{t('Movies')}</h2>
                 </div>
                 <Carousel key={shuffleGen}>
-                  {showMovies.map(item => (
+                  {shelves.movies.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: 'movie' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
@@ -400,16 +409,16 @@ export default function Home() {
               </section>
             )}
 
-            {showTvShows.length > 0 && (
+            {shelves.tvShows.length > 0 && (
               <section className="section" id="section-tv">
                 <div className="section-header">
                   <h2 className="section-title">{t('TV Shows')}</h2>
                 </div>
                 <Carousel key={shuffleGen}>
-                  {showTvShows.map(item => (
+                  {shelves.tvShows.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: 'tv' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
@@ -421,16 +430,16 @@ export default function Home() {
               </section>
             )}
 
-            {showAnime.length > 0 && (
+            {shelves.anime.length > 0 && (
               <section className="section" id="section-anime">
                 <div className="section-header">
                   <h2 className="section-title">{t('Anime')}</h2>
                 </div>
                 <Carousel key={shuffleGen}>
-                  {showAnime.map(item => (
+                  {shelves.anime.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: item.isAnime ? 'anime' : 'movie' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
@@ -446,20 +455,20 @@ export default function Home() {
               <div className="section-header">
                 <h2 className="section-title">{t('Browse by Genre')}</h2>
               </div>
-              <GenreTiles linkFor={(genre) => `/discover?genre=${encodeURIComponent(genre)}`} />
+              <GenreTiles linkFor={genreLink} />
             </section>
 
-            {showPopularMovies.length > 0 && (
+            {popularShelves.movies.length > 0 && (
               <section className="section" id="section-popular-movies">
                 <div className="section-header">
                   <h2 className="section-title">{t('Most Popular Movies on the Server')}</h2>
                   <span className="section-badge">{t('Last 90 Days')}</span>
                 </div>
                 <Carousel>
-                  {showPopularMovies.map(item => (
+                  {popularShelves.movies.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: 'movie' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
@@ -472,17 +481,17 @@ export default function Home() {
               </section>
             )}
 
-            {showPopularTvShows.length > 0 && (
+            {popularShelves.tvShows.length > 0 && (
               <section className="section" id="section-popular-tv">
                 <div className="section-header">
                   <h2 className="section-title">{t('Most Popular TV Shows on the Server')}</h2>
                   <span className="section-badge">{t('Last 90 Days')}</span>
                 </div>
                 <Carousel>
-                  {showPopularTvShows.map(item => (
+                  {popularShelves.tvShows.map(item => (
                     <MediaCard
                       key={item.ratingKey}
-                      item={{ ...item, mediaType: 'tv' }}
+                      item={item}
                       variant="home"
                       onOpenModal={handleOpenModal}
                       onToggleWatchlist={handleToggleWatchlist}
