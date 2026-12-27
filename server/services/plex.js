@@ -219,69 +219,116 @@ async function getShowSeasons(ratingKey) {
     .sort((a, b) => a.number - b.number);
 }
 
-// Fetch a single item by ratingKey and upsert it into the DB + in-memory cache.
-// Used by the Plex WebSocket handler to process individual new items exactly as
-// Tautulli does — no full library scan, just the specific item that was added.
-// For episodes, fetches the parent show instead (library_items stores shows, not episodes).
-async function fetchAndUpsertItem(ratingKey, sectionId) {
-  const data = await plexFetch(`/library/metadata/${ratingKey}?includeGuids=1`);
-  const item = data?.MediaContainer?.Metadata?.[0];
-  if (!item) return null;
+// Fields a re-analysis or a new episode moves without making the title any
+// different to recommend, search or filter by
+const VOLATILE_FIELDS = new Set(['leafCount', 'fileSize', 'videoResolution']);
 
-  // Episode → fetch the parent show instead, and bump the show's last-episode-added date
-  if (item.type === 'episode') {
-    const showKey = item.grandparentRatingKey;
-    if (!showKey) return null;
-    const result = await fetchAndUpsertItem(String(showKey), sectionId);
-    const epAdded = item.addedAt || 0;
-    if (epAdded) {
-      const existing = db.getLibraryItemByKey(String(showKey));
-      if (!existing || epAdded > (existing.lastEpisodeAddedAt || 0)) {
-        db.updateLastEpisodeAdded(String(showKey), epAdded);
-        const cached = libraryCache.get(String(sectionId || item.librarySectionID));
-        const cachedItem = cached?.data.find(i => i.ratingKey === String(showKey));
-        if (cachedItem) cachedItem.lastEpisodeAddedAt = epAdded;
-      }
-    }
-    return result;
+// 'new' | 'changed' | 'episodes' (only volatile fields moved) | 'same'
+function classifyItem(parsed) {
+  const stored = db.getLibraryItemByKey(parsed.ratingKey);
+  if (!stored) return 'new';
+  let result = 'same';
+  for (const [field, value] of Object.entries(parsed)) {
+    // The upsert keeps a stored external id when Plex stops sending one
+    if ((field === 'tmdbId' || field === 'tvdbId') && !value) continue;
+    if (JSON.stringify(value ?? null) === JSON.stringify(stored[field] ?? null)) continue;
+    if (!VOLATILE_FIELDS.has(field)) return 'changed';
+    result = 'episodes';
   }
-
-  // Season → fetch the parent show
-  if (item.type === 'season') {
-    const showKey = item.parentRatingKey;
-    if (!showKey) return null;
-    return fetchAndUpsertItem(String(showKey), sectionId);
-  }
-
-  if (item.type !== 'movie' && item.type !== 'show') return null;
-
-  const sid = sectionId || String(item.librarySectionID);
-  const parsed = { ...parseMediaItem(item), sectionId: sid };
-
-  db.upsertManyItems([parsed]);
-  // This is a detail payload (/library/metadata), so it carries producers/labels — persist
-  // them and stamp detail_synced_at so the background backfill skips this item.
-  db.updateItemDetailFields(parsed.ratingKey, { producers: parsed.producers, labels: parsed.labels });
-
-  // Update in-memory cache in place so getLibraryItems returns the latest data
-  const cached = libraryCache.get(sid);
-  if (cached) {
-    const idx = cached.data.findIndex(i => i.ratingKey === parsed.ratingKey);
-    if (idx >= 0) cached.data[idx] = parsed;
-    else cached.data.push(parsed);
-  }
-
-  // Check if this item fulfills any approved requests
-  if (parsed.tmdbId) {
-    try {
-      require('./requestFulfillment').checkAndNotifyFulfilled('plex sse');
-    } catch (err) {
-      console.warn('[plex] Fulfillment check failed:', err.message);
-    }
-  }
-
-  return parsed;
+  return result;
 }
+
+// Keys per /library/metadata request. Plex answers a comma list with the same
+// detail as single requests and leaves out keys it no longer has.
+const METADATA_BATCH = 40;
+
+async function fetchMetadataBatch(keys, failed) {
+  const items = [];
+  for (let i = 0; i < keys.length; i += METADATA_BATCH) {
+    const batch = keys.slice(i, i + METADATA_BATCH);
+    try {
+      const data = await plexFetch(`/library/metadata/${batch.join(',')}?includeGuids=1`);
+      items.push(...(data?.MediaContainer?.Metadata || []));
+    } catch (err) {
+      if (/^Plex API error 404\b/.test(err.message)) continue; // none of them exist any more
+      console.warn(`[plex] Metadata lookup failed for ${batch.length} item(s): ${err.message}`);
+      failed.push(...batch);
+    }
+  }
+  return items;
+}
+
+/**
+ * Bring the DB and the in-memory library up to date for the given rating keys,
+ * without a library scan. Episodes and seasons stand for their show, since
+ * library_items holds movies and shows only; an episode also moves its show's
+ * last-episode-added date.
+ *
+ * Returns `items` (every movie/show looked at), whether any title is `new` or
+ * `changed`, whether only episode counts or dates moved (`episodes`), and the
+ * keys whose lookup `failed`.
+ */
+async function upsertLibraryKeys(ratingKeys) {
+  const failed = [];
+  const titles = new Map();        // ratingKey -> metadata of a movie or show
+  const showSources = new Map();   // show key -> the event keys that led to it
+  const lastEpisodeAt = new Map(); // show key -> newest episode addedAt
+
+  for (const item of await fetchMetadataBatch(ratingKeys.map(String), failed)) {
+    if (item.type === 'movie' || item.type === 'show') {
+      titles.set(String(item.ratingKey), item);
+      continue;
+    }
+    const showKey = item.type === 'episode' ? item.grandparentRatingKey
+      : item.type === 'season' ? item.parentRatingKey : null;
+    if (!showKey) continue;
+    const key = String(showKey);
+    showSources.set(key, [...(showSources.get(key) || []), String(item.ratingKey)]);
+    if (item.type === 'episode') {
+      lastEpisodeAt.set(key, Math.max(lastEpisodeAt.get(key) || 0, item.addedAt || 0));
+    }
+  }
+
+  const showsToFetch = [...showSources.keys()].filter(key => !titles.has(key));
+  const failedShows = [];
+  for (const item of await fetchMetadataBatch(showsToFetch, failedShows)) {
+    if (item.type === 'show') titles.set(String(item.ratingKey), item);
+  }
+  for (const key of failedShows) failed.push(...showSources.get(key));
+
+  const result = { items: [], new: false, changed: false, episodes: false, failed };
+  for (const item of titles.values()) {
+    const parsed = { ...parseMediaItem(item), sectionId: String(item.librarySectionID) };
+    const state = classifyItem(parsed);
+    const cached = libraryCache.get(parsed.sectionId);
+    const idx = cached ? cached.data.findIndex(i => i.ratingKey === parsed.ratingKey) : -1;
+
+    if (state !== 'same') {
+      result[state] = true;
+      db.upsertManyItems([parsed]);
+      // This is a detail payload, so it carries producers/labels: persist them
+      // and stamp detail_synced_at so the background backfill skips this item.
+      db.updateItemDetailFields(parsed.ratingKey, { producers: parsed.producers, labels: parsed.labels });
+    }
+
+    const stored = db.getLibraryItemByKey(parsed.ratingKey);
+    const episodeAt = lastEpisodeAt.get(parsed.ratingKey) || 0;
+    if (episodeAt > (stored.lastEpisodeAddedAt || 0)) {
+      db.updateLastEpisodeAdded(parsed.ratingKey, episodeAt);
+      stored.lastEpisodeAddedAt = episodeAt;
+      result.episodes = true;
+    }
+
+    // Update the in-memory copy in place so getLibraryItems returns the latest data
+    if (cached) {
+      if (idx >= 0) cached.data[idx] = stored;
+      else cached.data.push(stored);
+    }
+    result.items.push(stored);
+  }
+  return result;
+}
+
 
 async function warmCache(sectionIds = null) {
   if (!isConfigured()) return;
@@ -338,7 +385,7 @@ async function getPlexSections() {
 // ── Producer/Label backfill ──────────────────────────────────────────────────
 // Producer and Label are not in the bulk /sections/all listing — only in the per-item
 // /library/metadata detail. New items get them free via the websocket handler
-// (fetchAndUpsertItem); this drains the existing backlog gradually in small throttled
+// (upsertLibraryKeys); this drains the existing backlog gradually in small throttled
 // batches so it never pins Plex. Restart-safe via library_items.detail_synced_at.
 let _detailBackfillRunning = false;
 
@@ -1011,7 +1058,7 @@ module.exports = {
   resyncAllSections,
   getPlexSections,
   invalidateCache,
-  fetchAndUpsertItem,
+  upsertLibraryKeys,
   getWatchlist,
   addToWatchlist,
   removeFromWatchlist,
@@ -1090,10 +1137,9 @@ function startWebSocket(onNewItem) {
               if (entry.identifier !== 'com.plexapp.plugins.library') continue;
               if (Number(entry.state) !== 5) continue;
               const ratingKey = String(entry.itemID || '');
-              const sectionId = String(entry.sectionID || entry.librarySectionID || '');
               if (!ratingKey) continue;
-              logger.info(`[plex sse] library.new ratingKey=${ratingKey} type=${entry.type} title="${entry.title || ''}"`);
-              onNewItem(ratingKey, sectionId);
+              logger.debug(`[plex sse] library.new ratingKey=${ratingKey} type=${entry.type} title="${entry.title || ''}"`);
+              onNewItem(ratingKey);
             }
           } catch { /* ignore malformed lines */ }
         }

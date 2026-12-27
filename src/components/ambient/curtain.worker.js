@@ -21,6 +21,7 @@ self.onmessage = ({ data }) => {
       runner.setState(data.state)
       runner.resize(data.width, data.height)
       runner.setPalette(data.palette)
+      self.postMessage({ type: 'ready', gl: runner.gl })
       break
     case 'resize':
       runner?.resize(data.width, data.height)

@@ -300,6 +300,49 @@ describe('explore recommendations', () => {
     expect(poolKeys(bob)).not.toContain('31:tv')
   })
 
+  it('warm-up rebuilds a pool only for a new play, an access change, a reset or age', async () => {
+    const builtAt = () => db.getDiscoverPool(KID).builtAt
+    // Marks the pool so a rebuild shows, without waiting for the clock
+    const warmed = async (age = 1000) => {
+      const { pools } = db.getDiscoverPool(KID)
+      const at = Date.now() - age
+      db.setDiscoverPool(KID, pools, at)
+      discoverRecommender.invalidateAllCaches()
+      await discoverRecommender.warmAllUserDiscoverCaches()
+      return builtAt() !== at
+    }
+    await discoverRecommender.warmAllUserDiscoverCaches()
+    expect(await warmed()).toBe(false)
+    expect(await warmed(4 * 60 * 60 * 1000)).toBe(false)
+    expect(await warmed(5.5 * 60 * 60 * 1000)).toBe(true) // would expire within the hour
+
+    // A play that started before the build but reached the history after it
+    db.upsertWatchHistoryBatch([{ historyId: 'h1', userId: KID, ratingKey: '101', mediaType: 'movie', watchedAt: Math.floor(Date.now() / 1000) - 60 }])
+    expect(await warmed()).toBe(true)
+    expect(await warmed()).toBe(false)
+
+    discoverRecommender.invalidateUserCache(KID)
+    await discoverRecommender.warmAllUserDiscoverCaches()
+    expect(builtAt()).toBeGreaterThan(0)
+
+    libraryAccess.saveSnapshot(KID, 'plex', { role: 'shared', sectionIds: ['2'] })
+    libraryAccess.invalidate()
+    expect(await warmed()).toBe(true)
+  })
+
+  it('stops offering a title as soon as it arrives in the library', async () => {
+    const access = libraryAccess.forUser(ALICE)
+    expect(poolKeys(await explore(ALICE, access))).toContain('500:movie')
+    db.prepare("INSERT INTO library_items (rating_key, section_id, title, year, type, tmdb_id, source) VALUES ('150', '1', 'Elsewhere', 2015, 'movie', '500', 'plex')").run()
+    try {
+      const data = await discoverRecommender.getDiscoverRecommendations(ALICE, null, { access })
+      expect(poolKeys(data)).not.toContain('500:movie')
+      expect(poolKeys(data)).toContain('600:tv')
+    } finally {
+      db.prepare("DELETE FROM library_items WHERE rating_key = '150'").run()
+    }
+  })
+
   it('an explicit undefined access sees nothing', async () => {
     // req.libraryAccess on a router without libraryAccess.middleware: every
     // library title is someone else's, so none counts as owned

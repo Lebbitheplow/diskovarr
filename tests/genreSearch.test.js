@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
+import { createRequire } from 'node:module'
 import { createRequestHarness } from './helpers/requestApp.js'
 
 // Genre browsing (/api/search?genre=X) reads the tmdb_cache_genres index
@@ -6,6 +7,8 @@ import { createRequestHarness } from './helpers/requestApp.js'
 // does, reporting per-type totals for the Movies/TV tabs.
 const h = createRequestHarness()
 const { db } = h
+const dbWorker = createRequire(import.meta.url)('../server/services/dbWorker.js')
+const titles = (genre, originalLanguage = null) => dbWorker.run('genreTitles', { genre, originalLanguage })
 
 const title = (tmdbId, mediaType, genres, originalLanguage = 'en', popularity = tmdbId) => ({
   tmdbId, mediaType, title: `${mediaType} ${tmdbId}`, year: 2020, genres, originalLanguage, popularity, voteAverage: 7, posterUrl: null,
@@ -44,24 +47,24 @@ describe('tmdb_cache_genres index', () => {
     expect(indexRows().filter(r => r.genre === 'Horror')).toHaveLength(2)
   })
 
-  it('looks titles up by genre and type, most popular first, optionally by language', () => {
-    const movies = db.getItemsByGenre('movie', 'Animation')
+  it('looks titles up by genre and type, most popular first, optionally by language', async () => {
+    const movies = (await titles('Animation')).movies
     expect(movies).toHaveLength(48)
     expect(movies[0].tmdbId).toBe(48)
-    expect(db.getItemsByGenre('tv', 'Animation')).toHaveLength(5)
-    expect(ids(db.getItemsByGenre('movie', 'Animation', { originalLanguage: 'ja' }))).toEqual(['48:movie', '47:movie', '46:movie'])
-    expect(db.getItemsByGenre('movie', 'Animation', { originalLanguage: 'fr' })).toEqual([])
-    expect(db.getItemsByGenre('movie', 'Western')).toEqual([])
+    expect((await titles('Animation')).tv).toHaveLength(5)
+    expect(ids((await titles('Animation', 'ja')).movies)).toEqual(['48:movie', '47:movie', '46:movie'])
+    expect((await titles('Animation', 'fr')).movies).toEqual([])
+    expect((await titles('Western')).movies).toEqual([])
   })
 
-  it('follows a title whose genres change, and goes with a deleted title', () => {
+  it('follows a title whose genres change, and goes with a deleted title', async () => {
     db.setTmdbCache(1, 'movie', title(1, 'movie', ['Horror']))
     expect(indexRows().filter(r => r.tmdb_id === 1 && r.media_type === 'movie').map(r => r.genre)).toEqual(['Horror'])
-    expect(db.getItemsByGenre('movie', 'Animation')).toHaveLength(47)
+    expect((await titles('Animation')).movies).toHaveLength(47)
 
     db.deleteTmdbCache(2, 'movie')
     expect(indexRows().filter(r => r.tmdb_id === 2 && r.media_type === 'movie')).toEqual([])
-    expect(db.getItemsByGenre('movie', 'Animation')).toHaveLength(46)
+    expect((await titles('Animation')).movies).toHaveLength(46)
   })
 
   it('tolerates cache rows that are not objects with a genres array', () => {

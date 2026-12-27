@@ -27,12 +27,16 @@
 }
 
 /* ── Glass surfaces ─────────────────────────────────────────── */
-/* The rail is the one always-on blur layer. Note that Chromium will not
-   render a backdrop-filter nested inside another one, which is why every
-   dropdown anchored here is rendered as a sibling by AppShell. */
-.rail {
-  backdrop-filter: blur(22px) saturate(150%);
-  -webkit-backdrop-filter: blur(22px) saturate(150%);
+/* The rail is frosted only as a drawer, where it slides over the page. On wider
+   screens nothing passes beneath it but the curtain, already soft, and blurring
+   that again on every curtain frame was the largest single cost of an idle page.
+   Note that Chromium will not render a backdrop-filter nested inside another one,
+   which is why every dropdown anchored here is rendered as a sibling by AppShell. */
+@media (max-width: 960px) {
+  .rail {
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+  }
 }
 
 /* Only once it has something to sit over — no idle blur layer at rest */

@@ -412,18 +412,22 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   setTimeout(() => reviewCardCache.sweepJob(), 60_000)
   setInterval(() => reviewCardCache.sweepJob(), 24 * 60 * 60 * 1000)
 
-  // Nightly DB backup via VACUUM INTO (consistent snapshot, doesn't block
-  // readers). First run 5 min after boot, then every 24h; keeps the last 7.
+  // Nightly DB backup via VACUUM INTO (consistent snapshot), on the database
+  // worker so requests keep being answered while it runs. Written under a
+  // temporary name first, so a run that is cut short never replaces a good
+  // backup. First run 5 min after boot, then every 24h; keeps the last 7.
   const BACKUP_KEEP = 7
-  const runDbBackup = () => {
+  const runDbBackup = async () => {
     try {
       const backupsDir = path.join(dataDir, 'backups')
       fs.mkdirSync(backupsDir, { recursive: true })
       const stamp = new Date().toISOString().slice(0, 10)
       const dest = path.join(backupsDir, `diskovarr-${stamp}.db`)
-      if (fs.existsSync(dest)) fs.rmSync(dest) // same-day rerun replaces
-      db.backupTo(dest)
-      filePerms.chmodIfOwned(dest, 0o600)
+      const partial = `${dest}.partial`
+      fs.rmSync(partial, { force: true })
+      await require('./services/dbWorker').run('backup', { dest: partial })
+      filePerms.chmodIfOwned(partial, 0o600)
+      fs.renameSync(partial, dest) // same-day rerun replaces
       const old = fs.readdirSync(backupsDir)
         .filter(f => /^diskovarr-\d{4}-\d{2}-\d{2}\.db$/.test(f))
         .sort()
@@ -775,29 +779,40 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     3 * 60 * 1000
   )
 
-  // Connect to Plex WebSocket for real-time new-content detection.
-  // Mimics how Tautulli receives library.new flags directly from PMS.
-  plexService.startWebSocket((ratingKey, sectionId) => {
-    plexService.fetchAndUpsertItem(ratingKey, sectionId)
-      .then((item) => {
-        recommender.invalidateAllCaches();
-        discoverRecommender.invalidateAllCaches();
-        process.emit('diskovarr:checkFulfilled');
-        if (item) {
-          try {
-            const monitorMatcher = require('./services/monitorMatcher');
-            const monitorNotifier = require('./services/monitorNotifier');
-            const content = monitorMatcher.buildContentFromLibrary(item);
-            monitorMatcher.evaluateContent(content, 'plex').then(matches => {
-              if (matches.length > 0) monitorNotifier.sendMatches(matches, 'plex');
-            }).catch(err => logger.warn('[plex ws] monitor evaluation failed:', err.message));
-          } catch (err) {
-            logger.warn('[plex ws] monitor evaluation failed:', err.message);
-          }
-        }
-      })
-      .catch(err => logger.warn('[plex ws] fetchAndUpsertItem error:', err.message));
-  });
+  // Connect to Plex's notification stream for real-time new-content detection.
+  // Mimics how Tautulli receives library.new flags directly from PMS. Events are
+  // handled in batches, and only a title that is new or really changed drops the
+  // recommendation caches, at most every 5 minutes: a long import would otherwise
+  // keep every user's picks permanently cold.
+  const { createEventQueue, throttle } = require('./services/plexLibraryEvents')
+  const dropRecCaches = throttle(() => {
+    recommender.invalidateAllCaches()
+    discoverRecommender.invalidateAllCaches()
+  }, 5 * 60 * 1000)
+  const plexEvents = createEventQueue({
+    process: keys => plexService.upsertLibraryKeys(keys),
+    onResult: async (result) => {
+      if (result.items.length === 0) return
+      if (result.new || result.changed) dropRecCaches()
+      // Resets the request shim's library cache
+      if (result.new || result.changed || result.episodes) process.emit('diskovarr:checkFulfilled')
+      try {
+        require('./services/requestFulfillment').checkAndNotifyFulfilled('plex sse')
+      } catch (err) {
+        logger.warn('[plex sse] fulfillment check failed:', err.message)
+      }
+      try {
+        const monitorMatcher = require('./services/monitorMatcher')
+        const monitorNotifier = require('./services/monitorNotifier')
+        const contents = result.items.map(monitorMatcher.buildContentFromLibrary)
+        const matches = await monitorMatcher.evaluateBatch(contents, 'plex')
+        if (matches.length > 0) monitorNotifier.sendMatches(matches, 'plex')
+      } catch (err) {
+        logger.warn('[plex sse] monitor evaluation failed:', err.message)
+      }
+    },
+  })
+  plexService.startWebSocket(ratingKey => plexEvents.push(ratingKey))
 })
 
 // Graceful shutdown: stop accepting connections, halt the notification queue

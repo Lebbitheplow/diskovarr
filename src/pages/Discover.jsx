@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useEffectEvent, useRef } from 'react'
+import React, { useState, useCallback, useEffect, useEffectEvent, useMemo, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   discoverApi,
@@ -13,6 +13,7 @@ import { SCORE_VALUES, FACET_FIELDS } from '../components/filterConstants'
 import { useTranslation } from 'react-i18next'
 import { withViewTransition } from '../utils/viewTransition'
 import { createLatestRequest } from '../utils/latestRequest'
+import useStableCallback from '../hooks/useStableCallback'
 import SkeletonLoader from '../components/SkeletonLoader'
 
 const emptyTags = () => Object.fromEntries(FACET_FIELDS.map(f => [f.field, new Set()]))
@@ -211,7 +212,7 @@ export default function Discover() {
     loadPage(shownQueryRef.current, page + 1)
   }, [requests, loadPage, page])
 
-  const handleToggleWatchlist = useCallback(async (item) => {
+  const handleToggleWatchlist = useStableCallback(async (item) => {
     const ratingKey = item.ratingKey
     const isInWatchlist = watchlistCache[ratingKey] || false
     try {
@@ -227,7 +228,7 @@ export default function Discover() {
     } catch (e) {
       toastError(e.message || t('Watchlist action failed'))
     }
-  }, [watchlistCache, toastSuccess, toastError, t])
+  })
 
   const handleDismiss = useCallback(async (item) => {
     try {
@@ -240,6 +241,9 @@ export default function Discover() {
       toastError(t('Dismiss failed'))
     }
   }, [toastSuccess, toastError, t])
+
+  // Memoised with the cards, so typing in a filter leaves the grid alone
+  const cards = useMemo(() => results.map(item => ({ ...item, mediaType: 'movie' })), [results])
 
   // Morphs the clicked poster into the modal's poster where supported
   const handleOpenModal = useCallback((item) => withViewTransition(() => setSelectedItem(item)), [])
@@ -301,10 +305,10 @@ export default function Discover() {
             <p>{t('No results match your filters')}</p>
           </div>
         ) : (
-          results.map(item => (
+          cards.map(item => (
             <MediaCard
               key={item.ratingKey}
-              item={{ ...item, mediaType: 'movie' }}
+              item={item}
               variant="home"
               onOpenModal={handleOpenModal}
               onToggleWatchlist={handleToggleWatchlist}

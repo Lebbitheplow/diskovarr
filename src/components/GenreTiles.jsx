@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { memo } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import Carousel from './Carousel'
@@ -35,9 +35,11 @@ const genreArt = (genre) => `/genres/${genre.toLowerCase().replace(/\s+/g, '-')}
 /**
  * Horizontal carousel of genre tiles. `linkFor(genre)` decides where a tile
  * goes, so the same shelf can point at the library filter (Home) or at TMDB
- * search (Explore) while looking identical.
+ * search (Explore) while looking identical. Memoised, so pass a stable `linkFor`.
  */
-export default function GenreTiles({ linkFor, genres = GENRES }) {
+export default memo(GenreTiles)
+
+function GenreTiles({ linkFor, genres = GENRES }) {
   const { t } = useTranslation()
   return (
     <Carousel variant="genre">

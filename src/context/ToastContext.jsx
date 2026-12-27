@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useLayoutEffect, useRef } from 'react'
+import React, { createContext, useContext, useState, useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 
 const ToastContext = createContext(null)
 
@@ -69,8 +69,15 @@ export function ToastProvider({ children }) {
     [addToast],
   )
 
+  // One object for good: a toast coming or going only re-renders the stack below,
+  // not every component that can raise one
+  const api = useMemo(
+    () => ({ success, error, info, withAction, removeToast }),
+    [success, error, info, withAction, removeToast],
+  )
+
   return (
-    <ToastContext.Provider value={{ success, error, info, withAction, toasts, removeToast }}>
+    <ToastContext.Provider value={api}>
       {children}
       <div className="toast-container" ref={stackRef}>
         {toasts.map(t => (

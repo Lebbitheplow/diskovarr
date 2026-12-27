@@ -1,8 +1,13 @@
-import React, { useState, useCallback } from 'react'
+import React, { memo, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { posterUrl as makePosterSrc, posterSrcSet, posterCandidates, CARD_SIZES } from '../utils/media'
 
-export default function MediaCard({
+// Memoised: pages hold well over a hundred of these, and most page updates (a
+// modal opening, one title joining the watchlist) concern one card or none. Give
+// it a stable `item` and stable handlers or the memo does nothing.
+export default memo(MediaCard)
+
+function MediaCard({
   item, onOpenModal, onToggleWatchlist, onDismiss, variant = 'home',
   isInWatchlist = false, isWatched = false
 }) {

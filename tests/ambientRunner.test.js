@@ -11,6 +11,19 @@ vi.mock('../src/components/ambient/curtain', () => ({
   }),
 }))
 
+// Whether this "browser" can run the WebGL curtain
+let glWorks = false
+const destroyed = vi.fn()
+vi.mock('../src/components/ambient/curtainGL', () => ({
+  supportsGL: () => glWorks,
+  default: () => ({
+    layout: vi.fn(),
+    draw: (t, opts) => draws.push({ t, still: opts.still, gl: true }),
+    destroy: destroyed,
+  }),
+}))
+vi.stubGlobal('OffscreenCanvas', class {})
+
 const { default: createRunner } = await import('../src/components/ambient/runner')
 
 function fakeCanvas() {
@@ -39,7 +52,7 @@ function fakeDisplay() {
 
 const PALETTE = { velvet: [1, 2, 3], sheen: [4, 5, 6] }
 
-beforeEach(() => { draws.length = 0 })
+beforeEach(() => { draws.length = 0; glWorks = false; destroyed.mockClear() })
 
 describe('ambient runner', () => {
   it('sizes the canvas at the render scale, not the device pixel size', () => {
@@ -49,14 +62,31 @@ describe('ambient runner', () => {
     expect([canvas.width, canvas.height]).toEqual([721, 450])
   })
 
-  it('draws every third frame on a 60 Hz display', () => {
+  it('draws 24 times a second on a 60 Hz display', () => {
     const display = fakeDisplay()
     const runner = createRunner(fakeCanvas(), display)
     runner.resize(800, 600)
     runner.setPalette(PALETTE)
     draws.length = 0
     display.frame(60)
-    expect(draws.length).toBe(20)
+    // One more when the second starts just before a draw is due
+    expect([24, 25]).toContain(draws.length)
+  })
+
+  it('uses the WebGL curtain where it runs, and says so', () => {
+    expect(createRunner(fakeCanvas(), fakeDisplay()).gl).toBe(false)
+    glWorks = true
+    const display = fakeDisplay()
+    const runner = createRunner(fakeCanvas(), display)
+    expect(runner.gl).toBe(true)
+    runner.resize(800, 600)
+    runner.setPalette(PALETTE)
+    display.frame(6)
+    expect(draws.length).toBeGreaterThan(1)
+    expect(draws.every(d => d.gl)).toBe(true)
+    runner.stop()
+    expect(destroyed).toHaveBeenCalledOnce()
+    expect(display.running).toBe(false)
   })
 
   it('stops while paused and resumes without the clock jumping ahead', () => {

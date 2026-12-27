@@ -5,11 +5,16 @@ import AppShell from './components/AppShell'
 import AmbientBackground from './components/AmbientBackground'
 
 // Lazy-loaded pages
-const Home = lazy(() => import('./pages/Home'))
-const Discover = lazy(() => import('./pages/Discover'))
-const Explore = lazy(() => import('./pages/Explore'))
-const Search = lazy(() => import('./pages/Search'))
-const Queue = lazy(() => import('./pages/Queue'))
+const loadHome = () => import('./pages/Home')
+const loadDiscover = () => import('./pages/Discover')
+const loadExplore = () => import('./pages/Explore')
+const loadSearch = () => import('./pages/Search')
+const loadQueue = () => import('./pages/Queue')
+const Home = lazy(loadHome)
+const Discover = lazy(loadDiscover)
+const Explore = lazy(loadExplore)
+const Search = lazy(loadSearch)
+const Queue = lazy(loadQueue)
 const Issues = lazy(() => import('./pages/Issues'))
 const WatchHistory = lazy(() => import('./pages/WatchHistory'))
 const Wrapped = lazy(() => import('./pages/Wrapped'))
@@ -25,6 +30,17 @@ const Callback = lazy(() => import('./pages/Callback'))
 const Admin = lazy(() => import('./pages/Admin'))
 const AdminLogin = lazy(() => import('./pages/AdminLogin'))
 const Privacy = lazy(() => import('./pages/Privacy'))
+
+// Fetch the landing page's code while the sign-in check is still in flight
+// instead of after it. A failure here is retried, and reported, by lazy().
+const LANDING = {
+  '/': loadHome,
+  '/discover': loadDiscover,
+  '/explore': loadExplore,
+  '/search': loadSearch,
+  '/queue': loadQueue,
+}
+LANDING[window.location.pathname]?.().catch(() => {})
 
 function LoadingScreen() {
   return (

@@ -14,9 +14,10 @@
   <meta name="apple-mobile-web-app-title" content="Diskovarr">
   <link rel="apple-touch-icon" href="/diskovarr-logo.png">
   <meta name="theme-color" content="#0d0a09">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Anton&family=Barlow+Condensed:wght@500;600;700&family=Barlow:ital,wght@0,400;0,500;0,600;1,400;1,500&display=swap" rel="stylesheet">
+  <!-- The faces every page opens with, fetched alongside the stylesheet instead of after it -->
+  <link rel="preload" href="/src/fonts/anton-400-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/src/fonts/barlow-400-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/src/fonts/barlow-condensed-600-latin.woff2" as="font" type="font/woff2" crossorigin>
   <!-- Apply the saved accent as inline styles before first paint. Inline styles
        on <html> win over any stylesheet regardless of load order, so this avoids
        a gold flash on every full page load (e.g. returning from the admin panel).
