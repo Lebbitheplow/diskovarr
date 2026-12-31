@@ -28,6 +28,8 @@ async function getValidTautulliUserIds() {
   }
 }
 
+const isConfigured = () => !!(getTautulliUrl() && getTautulliKey());
+
 async function tautulliGet(cmd, params = {}) {
   const query = new URLSearchParams({
     apikey: getTautulliKey(),
@@ -341,7 +343,9 @@ function storeHistoryRows(rawRows) {
   return count;
 }
 
-async function syncWatchHistory({ length = 10000 } = {}) {
+// `strict` rejects when Tautulli couldn't be read, for callers that act on what
+// was NOT watched and must not mistake an outage for an idle server.
+async function syncWatchHistory({ length = 10000, strict = false } = {}) {
   const raw = [];
   for (const type of ['movie', 'episode']) {
     try {
@@ -354,6 +358,7 @@ async function syncWatchHistory({ length = 10000 } = {}) {
       });
       raw.push(...(data.data || []));
     } catch (err) {
+      if (strict) throw err;
       console.warn(`syncWatchHistory (${type}) error:`, err.message);
     }
   }
@@ -468,4 +473,4 @@ async function ensureGroupedHistoryBackfill() {
   return n;
 }
 
-module.exports = { ensureGroupedHistoryBackfill, mapTautulliHistoryRow, supersededHistoryIds, getWatchedMovieKeys, getWatchedShowKeys, getFullHistory, getViewStats, getPopularItems, syncWatchHistory, syncFullWatchHistory, getGlobalViewStats, hasWatchHistoryData };
+module.exports = { isConfigured, ensureGroupedHistoryBackfill, mapTautulliHistoryRow, supersededHistoryIds, getWatchedMovieKeys, getWatchedShowKeys, getFullHistory, getViewStats, getPopularItems, syncWatchHistory, syncFullWatchHistory, getGlobalViewStats, hasWatchHistoryData };

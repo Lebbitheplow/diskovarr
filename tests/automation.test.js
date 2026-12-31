@@ -235,6 +235,42 @@ describe('deletion evaluator', () => {
     expect(matches.map(m => m.item.ratingKey)).toEqual(['m'])
   })
 
+  it('never_played treats a title marked as watched as played', () => {
+    const profile = { mediaType: 'movie', criteria: [{ field: 'never_played', op: 'eq', value: true }], exclusions: {} }
+    const ctx = { ...baseCtx, markedWatchedKeys: new Set(['seen']) }
+    const { matches } = evaluator.evaluateProfile(profile, [makeItem({ ratingKey: 'seen' }), makeItem({ ratingKey: 'unseen' })], ctx)
+    expect(matches.map(m => m.item.ratingKey)).toEqual(['unseen'])
+  })
+
+  it('last_added_days_ago keeps an old show with a recent episode', () => {
+    const profile = { mediaType: 'show', criteria: [{ field: 'last_added_days_ago', op: 'gt', value: 90 }], exclusions: {} }
+    const day = (n) => NOW - n * 86400
+    const items = [
+      makeItem({ ratingKey: 'stale', type: 'show', addedAt: day(400), lastEpisodeAddedAt: day(200) }),
+      makeItem({ ratingKey: 'running', type: 'show', addedAt: day(400), lastEpisodeAddedAt: day(10) }),
+      // Stored date is behind; Plex's own listing wins
+      makeItem({ ratingKey: 'behind', type: 'show', addedAt: day(400), lastEpisodeAddedAt: day(200) }),
+    ]
+    const ctx = { ...baseCtx, newestEpisodeAt: new Map([['behind', day(3)]]) }
+    expect(evaluator.evaluateProfile(profile, items, ctx).matches.map(m => m.item.ratingKey)).toEqual(['stale'])
+  })
+
+  it('a profile limited to folders skips other storage and keeps titles stored in both', () => {
+    const profile = { mediaType: 'movie', criteria: [{ field: 'year', op: 'eq', value: 2015 }], exclusions: {}, locations: ['/mnt/debrid/movies'] }
+    const items = ['debrid', 'nas', 'both', 'lookalike', 'unknown'].map(ratingKey => makeItem({ ratingKey }))
+    const ctx = { ...baseCtx, files: new Map([
+      ['debrid', ['/mnt/debrid/movies/A/a.mkv']],
+      ['nas', ['/NAS/Movies/B/b.mkv']],
+      ['both', ['/mnt/debrid/movies/C/c.mkv', '/NAS/Movies/C/c.mkv']],
+      ['lookalike', ['/mnt/debrid/movies2/D/d.mkv']],
+    ]) }
+    const { matches, excluded } = evaluator.evaluateProfile(profile, items, ctx)
+    expect(matches.map(m => m.item.ratingKey)).toEqual(['debrid'])
+    expect(excluded).toBe(1)
+    // Without file data nothing is deleted on a guess
+    expect(evaluator.evaluateProfile(profile, items, baseCtx).matches).toEqual([])
+  })
+
   it('flags profiles that need watch data', () => {
     expect(evaluator.usesWatchData({ criteria: [{ field: 'never_played', op: 'eq', value: true }] })).toBe(true)
     expect(evaluator.usesWatchData({ criteria: [{ field: 'year', op: 'lt', value: 2000 }] })).toBe(false)
@@ -330,6 +366,20 @@ describe('deletion candidates', () => {
     const pruned = automation.pruneStaleCandidates(profileId, [])
     expect(pruned).toBe(1)
     expect(automation.getCandidateById(candidate.id).status).toBe('deleted')
+  })
+
+  it('retries a failed deletion with its old grace anchor, but not forever', () => {
+    const upsert = () => automation.upsertCandidate({ profileId, ratingKey: 'f', title: 'F', mediaType: 'movie', status: 'matched' })
+    upsert()
+    const { id } = automation.getCandidates({ profileId })[0]
+    db.prepare('UPDATE deletion_candidates SET first_matched_at = 5 WHERE id = ?').run(id)
+    for (let i = 0; i < 5; i++) {
+      upsert()
+      expect(automation.getCandidateById(id)).toMatchObject({ status: 'matched', firstMatchedAt: 5 })
+      automation.setCandidateStatus(id, 'failed', { error: 'Riven unreachable' })
+    }
+    upsert()
+    expect(automation.getCandidateById(id).status).toBe('failed')
   })
 
   it('anchors the grace period at first match', () => {
@@ -515,36 +565,36 @@ describe('deletion executor — Jellyfin items', () => {
   })
 
   it('refreshAndEmptyTrash triggers one Jellyfin library refresh for jf_ sections', async () => {
-    await executor.refreshAndEmptyTrash(['jf_a', 'jf_b'])
+    await executor.refreshAndEmptyTrash([{ sectionId: 'jf_a', ratingKey: 'a' }, { sectionId: 'jf_b', ratingKey: 'b' }])
     expect(calls).toEqual([{ url: 'http://jellyfin.test:8096/Library/Refresh', method: 'POST' }])
   })
 
-  it('previewProfile includes Jellyfin items only while Jellyfin is enabled', () => {
+  it('previewProfile includes Jellyfin items only while Jellyfin is enabled', async () => {
     db.setSyncEnabledSections([{ id: 'jf_f', enabled: true }])
     db.upsertManyItems([{ ...jfItem({ ratingKey: 'guid-p', year: 1990 }), sectionId: 'jf_f' }])
     const profile = { name: 'old', mode: 'dry_run', criteria: [{ field: 'year', op: 'lt', value: 2000 }], match: 'all' }
-    expect(deletionService.previewProfile(profile).matches.map(m => m.ratingKey)).toContain('guid-p')
+    expect((await deletionService.previewProfile(profile)).matches.map(m => m.ratingKey)).toContain('guid-p')
     db.setSetting('jellyfin_enabled', '0')
-    expect(deletionService.previewProfile(profile).matches.map(m => m.ratingKey)).not.toContain('guid-p')
+    expect((await deletionService.previewProfile(profile)).matches.map(m => m.ratingKey)).not.toContain('guid-p')
     db.setSetting('jellyfin_enabled', '1')
     db.setSyncEnabledSections([])
   })
 
   // JF-22: an unlisted Jellyfin folder is synced (default-enabled), so it is a candidate too
-  it('previewProfile follows the ingestion rules for folders never toggled (dry run)', () => {
+  it('previewProfile follows the ingestion rules for folders never toggled (dry run)', async () => {
     db.setSyncEnabledSections([{ id: '1', enabled: true }, { id: '2', enabled: true }])
     db.upsertManyItems([
       { ...jfItem({ ratingKey: 'guid-new', year: 1990 }), sectionId: 'jf_new' },
       { ...jfItem({ ratingKey: 'guid-off', year: 1990 }), sectionId: 'jf_off' },
     ])
     const profile = { name: 'old', mode: 'dry_run', criteria: [{ field: 'year', op: 'lt', value: 2000 }], match: 'all' }
-    const matched = () => deletionService.previewProfile(profile).matches.map(m => m.ratingKey)
-    expect(matched()).toContain('guid-new')
-    expect(matched()).toContain('guid-off')
+    const matched = async () => (await deletionService.previewProfile(profile)).matches.map(m => m.ratingKey)
+    expect(await matched()).toContain('guid-new')
+    expect(await matched()).toContain('guid-off')
     // Explicitly disabled in Synced Libraries → out, the same as ingestion skips it
     db.setSyncEnabledSections([{ id: '1', enabled: true }, { id: '2', enabled: true }, { id: 'jf_off', enabled: false }])
-    expect(matched()).toContain('guid-new')
-    expect(matched()).not.toContain('guid-off')
+    expect(await matched()).toContain('guid-new')
+    expect(await matched()).not.toContain('guid-off')
     expect(calls).toEqual([]) // preview never deletes
     db.setSyncEnabledSections([])
   })
@@ -601,7 +651,7 @@ describe('deletion approval re-evaluates current conditions', () => {
 
   beforeEach(() => {
     deleteSpy = vi.spyOn(executor, 'deleteItem').mockResolvedValue({ method: 'radarr', notes: [] })
-    vi.spyOn(executor, 'refreshAndEmptyTrash').mockResolvedValue()
+    vi.spyOn(executor, 'refreshAndEmptyTrash').mockResolvedValue([])
   })
   afterEach(() => vi.restoreAllMocks())
 

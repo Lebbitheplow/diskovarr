@@ -6,6 +6,7 @@ const db = require('../db/database');
 const logger = require('./logger');
 const { enqueueForUser } = require('./notificationAgents');
 const seasonAvailability = require('./seasonAvailability');
+const watchlist = require('./watchlist');
 
 // Create and enqueue a request_available notification for the requester.
 // Idempotent: skips if notified_available_at is already set.
@@ -65,7 +66,6 @@ function notifyRequestAvailable(request) {
 // therefore the fulfillment record, set only once the content is really there.
 function checkAndNotifyFulfilled(source) {
   const fulfilled = db.getUnnotifiedFulfilledRequests();
-  if (fulfilled.length === 0) return 0;
   const ids = [];
   let gated = 0;
   for (const req of fulfilled) {
@@ -78,7 +78,16 @@ function checkAndNotifyFulfilled(source) {
     logger.info(`[fulfillment] ${source}: ${ids.length} request(s) now available in library`);
   }
   if (gated) scheduleSeasonCheck();
+  // Also when nothing was newly stamped: a title an external app reported
+  // available may only have reached the library now.
+  addToWatchlists();
   return ids.length;
+}
+
+// Watchlist the available titles whose requester asked for it. Runs in the
+// background; a failed add is retried on the next pass.
+function addToWatchlists() {
+  watchlist.addAvailableRequests().catch(e => logger.warn('[fulfillment] watchlist add failed:', e.message));
 }
 
 // ── Season-gated requests ─────────────────────────────────────────────────────
@@ -166,8 +175,11 @@ async function checkSeasonGatedRequests(source = 'season check') {
     db.markRequestsNotifiedAvailable([fresh.id]);
     done++;
   }
-  if (done) logger.info(`[fulfillment] ${source}: ${done} season request(s) now available in library`);
+  if (done) {
+    logger.info(`[fulfillment] ${source}: ${done} season request(s) now available in library`);
+    addToWatchlists();
+  }
   return done;
 }
 
-module.exports = { notifyRequestAvailable, checkAndNotifyFulfilled, checkSeasonGatedRequests };
+module.exports = { notifyRequestAvailable, addToWatchlists, checkAndNotifyFulfilled, checkSeasonGatedRequests };

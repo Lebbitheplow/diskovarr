@@ -3,34 +3,18 @@
 // back to Plex's own metadata DELETE (requires "Allow media deletion" on the
 // server). Afterwards: best-effort Riven/DUMB removal (symlinks, Riven's record
 // and the debrid torrent) and request cleanup so DUMB's approved-request
-// polling can't immediately re-request the item.
+// polling can't immediately re-request the item. Titles stored in Riven's own
+// library take deleteViaRiven instead, which touches nothing outside Riven.
 const db = require('../../db/database');
 const plexService = require('../plex');
+const { plexRequest } = require('./libraryFiles');
+const { refreshAndEmptyTrash } = require('./plexCleanup');
+const rivenIndex = require('./rivenIndex');
+const pendingTorrents = require('./pendingTorrents');
 const tmdbService = require('../tmdb');
 const rivenClient = require('../rivenClient');
 const debridClient = require('../debridClient');
 const logger = require('../logger');
-
-const PLEX_HEADERS = {
-  'Accept': 'application/json',
-  'X-Plex-Client-Identifier': 'diskovarr-app',
-  'X-Plex-Product': 'Diskovarr',
-};
-
-async function plexRequest(path, { method = 'GET' } = {}) {
-  const res = await fetch(`${plexService.getPlexUrl()}${path}`, {
-    method,
-    headers: { ...PLEX_HEADERS, 'X-Plex-Token': plexService.getPlexToken() },
-    signal: AbortSignal.timeout(60000),
-  });
-  if (!res.ok) {
-    const err = new Error(`Plex API error ${res.status} for ${method} ${path}`);
-    err.status = res.status;
-    throw err;
-  }
-  const text = await res.text();
-  try { return text ? JSON.parse(text) : null; } catch { return null; }
-}
 
 async function arrFetch(baseUrl, apiKey, path, { method = 'GET' } = {}) {
   const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
@@ -115,7 +99,9 @@ async function deleteViaJellyfin(item) {
 // the library symlinks and Riven's own record, so Riven never re-adds it), then
 // delete its torrents from the debrid account Riven downloads with.
 // Returns { removed, notes } — `removed` is true once Riven dropped the item.
-async function removeFromRiven(item) {
+// `index` (rivenIndex) keeps torrents that other titles still use; false means
+// that couldn't be checked, so every torrent is kept.
+async function removeFromRiven(item, index) {
   if (!rivenClient.isRivenEnabled() || !rivenClient.getRivenApiKey() || !item.tmdbId) {
     return { removed: false, notes: [] };
   }
@@ -129,6 +115,19 @@ async function removeFromRiven(item) {
   if (!removed) return { removed: false, notes: ['riven: not found'] };
   logger.info(`[deletion] removed from Riven: ${removed.id} (${item.title})`);
   const notes = [`riven: removed ${removed.id}`];
+  if (index) {
+    rivenIndex.forgetTitle(index, String(removed.id));
+    const shared = removed.folders.filter(name => index.torrentUsers.has(name));
+    if (shared.length > 0) {
+      removed.folders = removed.folders.filter(name => !shared.includes(name));
+      notes.push(`debrid: kept ${shared.length} torrent(s) other titles use`);
+    }
+  }
+
+  if (index === false) {
+    notes.push('debrid: torrents kept, other titles may use them');
+    return { removed: true, notes };
+  }
 
   try {
     const account = await rivenClient.getDebridAccount();
@@ -146,21 +145,84 @@ async function removeFromRiven(item) {
   return { removed: true, notes };
 }
 
-// Remove old requests for this title so nothing re-requests it: DUMB pull mode
-// serves approved discover_requests rows to decypharr, and the watchlist
+// Remove every request for this title so nothing re-requests it: DUMB pull mode
+// serves approved discover_requests rows to Riven/decypharr, and the watchlist
 // auto-request path also consults them. Also flags the title as 'deleted' on any
-// monitored list that contains it, so list sync skips it from now on.
-function cleanupRequests(item) {
-  if (!item.tmdbId) return;
-  const requests = db.prepare(
-    'DELETE FROM discover_requests WHERE tmdb_id = ? AND media_type = ?'
-  ).run(Number(item.tmdbId), item.type === 'show' ? 'tv' : 'movie');
-  db.prepare(
-    'UPDATE list_source_items SET status = ? WHERE tmdb_id = ? AND media_type = ?'
-  ).run('deleted', Number(item.tmdbId), item.type === 'show' ? 'tv' : 'movie');
-  if (requests.changes > 0) {
-    logger.info(`[deletion] removed ${requests.changes} old request(s) for "${item.title}"`);
+// monitored list that contains it, so list sync skips it from now on. Riven can
+// know a title under other ids than Plex does, hence `titles` (rivenIndex rows).
+function cleanupRequests(item, titles = []) {
+  const mediaType = item.type === 'show' ? 'tv' : 'movie';
+  const ids = (values) => [...new Set(values.map(Number).filter(n => Number.isInteger(n) && n > 0))];
+  const tmdbIds = ids([item.tmdbId, ...titles.map(t => t.tmdbId)]);
+  const tvdbIds = mediaType === 'tv' ? ids([item.tvdbId, ...titles.map(t => t.tvdbId)]) : [];
+  let removed = 0;
+  for (const id of tmdbIds) {
+    removed += db.prepare('DELETE FROM discover_requests WHERE tmdb_id = ? AND media_type = ?').run(id, mediaType).changes;
+    db.prepare('UPDATE list_source_items SET status = ? WHERE tmdb_id = ? AND media_type = ?').run('deleted', id, mediaType);
   }
+  for (const id of tvdbIds) {
+    removed += db.prepare('DELETE FROM discover_requests WHERE tvdb_id = ? AND media_type = ?').run(id, mediaType).changes;
+  }
+  if (removed > 0) logger.info(`[deletion] removed ${removed} old request(s) for "${item.title}"`);
+  return removed;
+}
+
+// Drop the cached row immediately (the next section resync would prune it
+// anyway) and flush the in-memory library cache. Archived first, so watch
+// history keeps the title's identity and runtime.
+function forgetLibraryItem(item) {
+  db.archiveLibraryItemsByKeys([String(item.ratingKey)]);
+  db.prepare('DELETE FROM library_items WHERE rating_key = ?').run(String(item.ratingKey));
+  try { plexService.invalidateCache(); } catch {}
+}
+
+/**
+ * Delete a title that lives in Riven's library: its requests, its Riven entry
+ * (which removes the symlinks) and the debrid torrents no other title uses.
+ * Radarr, Sonarr and Plex's file delete are never involved, so copies stored
+ * elsewhere are safe. `plan` comes from rivenIndex.planRemoval.
+ * Returns { method: 'riven', notes, freedTorrents }.
+ */
+async function deleteViaRiven(item, plan, index) {
+  const notes = [];
+  // Requests go first: Riven polls them every minute and would add the title
+  // straight back.
+  const requests = cleanupRequests(item, plan.titles);
+  if (requests) notes.push(`requests: removed ${requests}`);
+
+  for (const title of plan.titles) {
+    await rivenClient.removeById(title.id);
+    if (await rivenClient.getItemById(title.id)) throw new Error(`Riven still has ${title.id} after removing it`);
+    rivenIndex.forgetTitle(index, title.id);
+    notes.push(`riven: removed ${title.id}`);
+  }
+
+  // Riven no longer knows these torrents, so one that can't be deleted now is
+  // written down and retried on the next run instead of being orphaned.
+  let freedTorrents = 0;
+  const failed = [];
+  for (const name of plan.torrents) {
+    for (const id of index.accountTorrents.get(name) || []) {
+      try {
+        await debridClient.deleteTorrent(index.account, id);
+        freedTorrents++;
+      } catch (e) {
+        failed.push(name);
+        logger.warn(`[deletion] could not delete torrent "${name}": ${e.message}`);
+      }
+    }
+    index.accountTorrents.delete(name);
+  }
+  if (failed.length > 0) pendingTorrents.add(index.account.provider, failed);
+  if (index.account) {
+    notes.push(`${index.account.provider}: deleted ${freedTorrents} torrent(s)`
+      + (failed.length ? `, ${failed.length} to retry` : '')
+      + (plan.sharedTorrents.length ? `, kept ${plan.sharedTorrents.length} other titles use` : ''));
+  }
+
+  forgetLibraryItem(item);
+  logger.info(`[deletion] deleted "${item.title}" (${item.ratingKey}) via riven — ${notes.join('; ')}`);
+  return { method: 'riven', notes, freedTorrents };
 }
 
 /**
@@ -168,7 +230,7 @@ function cleanupRequests(item) {
  * { method: 'radarr'|'sonarr'|'plex'|'jellyfin'|'riven', notes: [...] }; throws when every
  * applicable path failed (nothing was deleted).
  */
-async function deleteItem(item, profile) {
+async function deleteItem(item, profile, { index = null } = {}) {
   const source = item.source || 'plex';
   if (source !== 'plex' && source !== 'jellyfin') {
     throw new Error(`Refusing to delete ${source} item "${item.title}" — no delete path for this source`);
@@ -198,7 +260,7 @@ async function deleteItem(item, profile) {
     }
   }
 
-  const riven = await removeFromRiven(item);
+  const riven = await removeFromRiven(item, index);
   notes.push(...riven.notes);
   if (mediaServerError) {
     if (!riven.removed) throw mediaServerError;
@@ -207,44 +269,10 @@ async function deleteItem(item, profile) {
   }
   cleanupRequests(item);
 
-  // Drop the cached row immediately (the next section resync would prune it
-  // anyway) and flush the in-memory library cache.
-  // Archived first, so watch history keeps the title's identity and runtime.
-  db.archiveLibraryItemsByKeys([String(item.ratingKey)]);
-  db.prepare('DELETE FROM library_items WHERE rating_key = ?').run(String(item.ratingKey));
-  try { plexService.invalidateCache(); } catch {}
+  forgetLibraryItem(item);
 
   logger.info(`[deletion] deleted "${item.title}" (${item.ratingKey}) via ${method}${notes.length ? ' — ' + notes.join('; ') : ''}`);
   return { method, notes };
 }
 
-// After real deletions: make Plex notice missing files and clear its trash so
-// items don't linger as "unavailable" entries.
-async function refreshAndEmptyTrash(sectionIds) {
-  const unique = new Set(sectionIds);
-  // Jellyfin has no per-library trash; one library scan picks up the removals.
-  if ([...unique].some(id => String(id).startsWith('jf_'))) {
-    try {
-      const jellyfin = require('../jellyfin');
-      if (jellyfin.isEnabled()) {
-        await jellyfin.jfFetch('/Library/Refresh', { method: 'POST' });
-        logger.info('[deletion] triggered Jellyfin library refresh');
-      }
-    } catch (e) {
-      logger.warn(`[deletion] Jellyfin library refresh failed: ${e.message}`);
-    }
-  }
-  for (const sectionId of unique) {
-    if (String(sectionId).startsWith('jf_')) continue; // Plex API below
-    try {
-      await plexRequest(`/library/sections/${sectionId}/refresh`);
-      await new Promise(r => setTimeout(r, 10000));
-      await plexRequest(`/library/sections/${sectionId}/emptyTrash`, { method: 'PUT' });
-      logger.info(`[deletion] refreshed + emptied trash for section ${sectionId}`);
-    } catch (e) {
-      logger.warn(`[deletion] refresh/emptyTrash failed for section ${sectionId}: ${e.message}`);
-    }
-  }
-}
-
-module.exports = { deleteItem, refreshAndEmptyTrash, deleteViaJellyfin };
+module.exports = { deleteItem, deleteViaRiven, refreshAndEmptyTrash, deleteViaJellyfin };

@@ -1,6 +1,7 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { adminAutomation } from '../../../services/adminApi'
+import ProfileLocations from './ProfileLocations'
 
 // Field catalog mirrors VALID_CRITERIA_FIELDS on the server.
 const NUM_OPS = [
@@ -22,6 +23,7 @@ const LIST_OPS = [
 
 const FIELDS = [
   { value: 'added_days_ago', label: 'Added to library (days ago)', kind: 'number', unit: 'days', defaultOp: 'gt' },
+  { value: 'last_added_days_ago', label: 'Newest addition or episode (days ago)', kind: 'number', unit: 'days', defaultOp: 'gt' },
   { value: 'last_played_days_ago', label: 'Not played in (days — includes never played)', kind: 'number', unit: 'days', defaultOp: 'gt' },
   { value: 'never_played', label: 'Never played', kind: 'bool' },
   { value: 'plays', label: 'Total plays (all users)', kind: 'number', defaultOp: 'lt' },
@@ -74,7 +76,7 @@ function CriterionRow({ criterion, onChange, onRemove, t }) {
 
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
-      <select className="conn-select" style={{ maxWidth: 270 }} value={criterion.field} onChange={(e) => handleFieldChange(e.target.value)}>
+      <select className="conn-select" style={{ maxWidth: 290 }} value={criterion.field} onChange={(e) => handleFieldChange(e.target.value)}>
         {FIELDS.map(f => <option key={f.value} value={f.value}>{t(f.label)}</option>)}
       </select>
       {def.kind !== 'bool' && (
@@ -118,7 +120,8 @@ function serializeCriteria(criteria) {
     if (def.kind === 'list' && typeof c.value === 'string') {
       return { ...c, value: c.value.split(',').map(s => s.trim()).filter(Boolean) }
     }
-    if (def.kind === 'number') return { ...c, value: Number(c.value) }
+    // A blank box must stay blank (and be refused), not become "more than 0"
+    if (def.kind === 'number') return { ...c, value: String(c.value).trim() === '' ? '' : Number(c.value) }
     return c
   })
 }
@@ -145,19 +148,39 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
     labels: (profile?.exclusions?.labels || []).join(', '),
     minAgeDays: profile?.exclusions?.minAgeDays || (profile ? '' : 14),
   })
+  const [slotsOnly, setSlotsOnly] = useState(profile ? !!profile.exclusions?.debridSlotsOnly : true)
+  const [folders, setFolders] = useState(null)
+  const [foldersError, setFoldersError] = useState(null)
+  const [chosenFolders, setChosenFolders] = useState(profile ? profile.locations || [] : null)
   const [preview, setPreview] = useState(null)
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    adminAutomation.getLocations()
+      .then(({ data }) => setFolders(data.locations || []))
+      .catch(e => setFoldersError(e.message))
+  }, [])
+
+  const typeFolders = (folders || []).filter(l => l.type === form.mediaType)
+  // While Plex's folders can't be listed, a saved setting is kept as it is
+  const foldersUnknown = editing && !typeFolders.length
+  const usesRiven = (chosenFolders || []).some(path => typeFolders.find(l => l.path === path)?.riven)
+  const onlyRiven = usesRiven && chosenFolders.every(path => typeFolders.find(l => l.path === path)?.riven)
+  // With one folder there is nothing to choose
+  const mustChoose = chosenFolders === null && typeFolders.length > 1
 
   const set = (key, value) => setForm(prev => ({ ...prev, [key]: value }))
 
   const buildPayload = () => ({
     ...form,
     gracePeriodDays: Number(form.gracePeriodDays) || 0,
-    maxDeletionsPerRun: Number(form.maxDeletionsPerRun) || 10,
+    maxDeletionsPerRun: form.maxDeletionsPerRun === '' ? 10 : Number(form.maxDeletionsPerRun),
     criteria: serializeCriteria(criteria),
+    locations: chosenFolders || [],
     exclusions: {
       watchlisted: exclusions.watchlisted,
+      ...((usesRiven || foldersUnknown) && slotsOnly ? { debridSlotsOnly: true } : {}),
       collections: exclusions.collections.split(',').map(s => s.trim()).filter(Boolean),
       labels: exclusions.labels.split(',').map(s => s.trim()).filter(Boolean),
       ...(Number(exclusions.minAgeDays) > 0 ? { minAgeDays: Number(exclusions.minAgeDays) } : {}),
@@ -166,6 +189,7 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
 
   const handlePreview = async () => {
     if (criteria.length === 0) return onToast(t('Add at least one criterion first'), 'error')
+    if (mustChoose || (!editing && !folders)) return onToast(foldersError || t('Choose which library folders this profile may delete from'), 'error')
     setPreviewing(true)
     setPreview(null)
     try {
@@ -181,6 +205,7 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
   const handleSave = async () => {
     if (!form.name.trim()) return onToast(t('Name is required'), 'error')
     if (criteria.length === 0) return onToast(t('Add at least one criterion — an empty profile matches nothing'), 'error')
+    if (mustChoose || (!editing && !folders)) return onToast(foldersError || t('Choose which library folders this profile may delete from'), 'error')
     setSaving(true)
     try {
       const payload = buildPayload()
@@ -195,6 +220,7 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
     }
   }
 
+  const totalTorrents = preview?.matches ? preview.matches.reduce((s, m) => s + (m.torrents || 0), 0) : 0
   const totalGb = preview?.matches ? preview.matches.reduce((s, m) => s + (m.fileSize || 0), 0) / 1e9 : 0
 
   return (
@@ -210,7 +236,7 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
           </div>
           <div className="conn-field-group">
             <label className="conn-field-label">{t('Applies to')}</label>
-            <select className="conn-select" value={form.mediaType} onChange={(e) => set('mediaType', e.target.value)}>
+            <select className="conn-select" value={form.mediaType} onChange={(e) => { set('mediaType', e.target.value); setChosenFolders(null) }}>
               <option value="movie">{t('Movies')}</option>
               <option value="show">{t('TV Shows')}</option>
             </select>
@@ -242,6 +268,22 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
             {t('+ Add criterion')}
           </button>
         </div>
+
+        <ProfileLocations locations={typeFolders} error={foldersError} value={chosenFolders} onChange={setChosenFolders} />
+        {usesRiven && (
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>
+              {t('Titles in Riven folders are removed from Riven and the debrid account, and their requests are deleted so they are not added again. Radarr and Sonarr are not involved.')}
+            </div>
+            <div className="conn-toggle-row" style={{ margin: 0 }}>
+              <span className="conn-toggle-sublabel">{t('Only titles that free a slot in the debrid account')}</span>
+              <label className="slide-toggle">
+                <input type="checkbox" checked={slotsOnly} onChange={(e) => setSlotsOnly(e.target.checked)} />
+                <span className="slide-track" />
+              </label>
+            </div>
+          </div>
+        )}
 
         <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, marginBottom: 14 }}>
           <label className="conn-field-label" style={{ marginBottom: 6, display: 'block' }}>{t('Never delete (exclusions)')}</label>
@@ -279,16 +321,18 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
             </div>
           )}
           <div className="conn-field-group">
-            <label className="conn-field-label">{t('Max deletions per run')}</label>
-            <input type="number" min="1" className="conn-input" style={{ maxWidth: 90 }} value={form.maxDeletionsPerRun} onChange={(e) => set('maxDeletionsPerRun', e.target.value)} />
+            <label className="conn-field-label">{t('Max deletions per run (0 = no limit)')}</label>
+            <input type="number" min="0" className="conn-input" style={{ maxWidth: 90 }} value={form.maxDeletionsPerRun} onChange={(e) => set('maxDeletionsPerRun', e.target.value)} />
           </div>
-          <div className="conn-toggle-row" style={{ margin: 0, alignSelf: 'flex-end' }}>
-            <span className="conn-toggle-sublabel">{t('Block re-download in Radarr/Sonarr')}</span>
-            <label className="slide-toggle">
-              <input type="checkbox" checked={form.arrImportExclusion} onChange={(e) => set('arrImportExclusion', e.target.checked)} />
-              <span className="slide-track" />
-            </label>
-          </div>
+          {!onlyRiven && (
+            <div className="conn-toggle-row" style={{ margin: 0, alignSelf: 'flex-end' }}>
+              <span className="conn-toggle-sublabel">{t('Block re-download in Radarr/Sonarr')}</span>
+              <label className="slide-toggle">
+                <input type="checkbox" checked={form.arrImportExclusion} onChange={(e) => set('arrImportExclusion', e.target.checked)} />
+                <span className="slide-track" />
+              </label>
+            </div>
+          )}
         </div>
 
         <div style={{ marginBottom: 14 }}>
@@ -301,8 +345,14 @@ export default function ProfileEditorModal({ profile, onClose, onSaved, onToast 
               <div style={{ fontSize: 13, marginBottom: 8 }}>
                 <strong>{preview.matches.length}</strong> {t('matches')}
                 {totalGb > 0 && <> · {totalGb.toFixed(1)} GB</>}
+                {totalTorrents > 0 && <> · {totalTorrents} {t('debrid torrents')}</>}
                 {preview.excluded > 0 && <span style={{ color: 'var(--text-muted)' }}> · {preview.excluded} {t('protected by exclusions')}</span>}
               </div>
+              {preview.torrentsPending && (
+                <div style={{ fontSize: 12, color: '#ffb74d', marginBottom: 8 }}>
+                  {t("Riven's library is still being read, so titles that would free no debrid slot are included here. Preview again in a few minutes for the exact list.")}
+                </div>
+              )}
               {preview.matches.slice(0, 50).map(m => (
                 <div key={m.ratingKey} style={{ fontSize: 12, padding: '3px 0', borderBottom: '1px solid var(--border)' }}>
                   <strong>{m.title}</strong> {m.year ? `(${m.year})` : ''}

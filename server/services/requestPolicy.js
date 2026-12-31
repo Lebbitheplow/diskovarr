@@ -344,9 +344,12 @@ async function denyRequest(found, note = null) {
 // RequestError carrying the HTTP status for policy refusals and submission
 // failures; nothing is stored when it throws. `access` is the requester's
 // library access (req.libraryAccess); omitted, it is looked up from userId.
+// `watchlistOnAvailable` (the request dialog's checkbox) stays off for the
+// automated callers.
 async function createRequest({
   userId, username, tmdbId, tvdbId = null, mediaType, title, service,
   seasons = null, downloader, youtube, privileged = false, origin = 'request', access,
+  watchlistOnAvailable = false,
 }) {
   if (downloader === 'youtube' && !youtubeRequestsEnabled()) {
     throw new RequestError(400, 'YouTube requests are not enabled');
@@ -380,7 +383,10 @@ async function createRequest({
     const autoApprove = db.getEffectiveAutoApprove(userId, mediaType);
     const posterUrl = db.getTmdbCache(tmdbId, mediaType)?.posterUrl || null;
     // Specific seasons are only fulfilled once those seasons are in the library
-    const extras = { tvdbId, downloader, youtube, seasonGated: mediaType === 'tv' && isSeasonGated(plan, { tmdbId, tvdbId }) };
+    const extras = {
+      tvdbId, downloader, youtube, watchlistOnAvailable,
+      seasonGated: mediaType === 'tv' && isSeasonGated(plan, { tmdbId, tvdbId }),
+    };
     const who = username || userId;
 
     if (!autoApprove) {

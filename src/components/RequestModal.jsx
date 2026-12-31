@@ -48,6 +48,7 @@ export default function RequestModal({ item, services, onClose, onSubmitted }) {
   const [selectedChannel, setSelectedChannel] = useState(null)
   const [channelQuery, setChannelQuery] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [addToWatchlist, setAddToWatchlist] = useState(true)
 
   // Reset per-item state when a different item opens (render-phase adjustment,
   // React's recommended alternative to a state-resetting effect)
@@ -60,6 +61,7 @@ export default function RequestModal({ item, services, onClose, onSubmitted }) {
     setChannelQuery('')
     setAdvancedOpen(false)
     setYoutubeMode(false)
+    setAddToWatchlist(true)
     // TVDB-sourced items carry their season list from the Sonarr lookup
     setSeasons(item && item.mediaType === 'tv' && Array.isArray(item.seasons) ? item.seasons.map(seasonFromNumber) : [])
     setSeasonsLoading(needsSeasonFetch(item))
@@ -146,6 +148,7 @@ export default function RequestModal({ item, services, onClose, onSubmitted }) {
         year: item.year || null,
         service,
         seasons: seasonNums,
+        watchlistOnAvailable: addToWatchlist,
         ...(dl === 'youtube' ? {
           downloader: 'youtube',
           youtube: { channelId: selectedChannel.channelId, channelTitle: selectedChannel.title, playlistIds: [] },
@@ -163,7 +166,7 @@ export default function RequestModal({ item, services, onClose, onSubmitted }) {
     } finally {
       setSubmitting(false)
     }
-  }, [item, submitting, isYoutubeItem, selectedChannel, selectedSeasons, missingMode, hasBlocked, selectableNums, onSubmitted, onClose, toastSuccess, toastError, t])
+  }, [item, submitting, isYoutubeItem, selectedChannel, selectedSeasons, missingMode, hasBlocked, selectableNums, addToWatchlist, onSubmitted, onClose, toastSuccess, toastError, t])
 
   if (!item) return null
 
@@ -318,6 +321,17 @@ export default function RequestModal({ item, services, onClose, onSubmitted }) {
               </button>
             </div>
           </div>
+        )}
+        {!nothingToRequest && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '12px 0 14px', fontSize: '0.85rem', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              className="themed-checkbox"
+              checked={addToWatchlist}
+              onChange={e => setAddToWatchlist(e.target.checked)}
+            />
+            {t("Add to my watchlist once it's available")}
+          </label>
         )}
         {altOptions.length > 0 && (
           <div style={{ marginBottom: '12px' }}>

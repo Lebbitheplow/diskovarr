@@ -1239,5 +1239,6 @@
   "Search TMDB": "Buscar en TMDB",
   "Linked to {{title}}": "Vinculado a {{title}}",
   "Couldn't link this title": "No se pudo vincular este título",
-  "Completion unknown: the title is no longer in the library": "Progreso desconocido: el título ya no está en la biblioteca"
+  "Completion unknown: the title is no longer in the library": "Progreso desconocido: el título ya no está en la biblioteca",
+  "Add to my watchlist once it's available": "Añadir a mi lista de seguimiento cuando esté disponible"
 }

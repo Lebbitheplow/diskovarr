@@ -1352,6 +1352,24 @@ db.exec(`CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, ran_at IN
         `);
       },
     },
+    {
+      // Deletion profiles can be limited to some of Plex's library folders
+      // (JSON array of paths, [] = all), and a failed deletion is retried a
+      // limited number of times.
+      name: 'deletion_locations_v1',
+      sql: () => {
+        try { db.exec("ALTER TABLE deletion_profiles ADD COLUMN locations_json TEXT NOT NULL DEFAULT '[]'"); } catch {}
+        try { db.exec('ALTER TABLE deletion_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0'); } catch {}
+      },
+    },
+    {
+      // 1 while a request still has to be added to its requester's watchlist
+      // once the title is available; back to 0 when that is done.
+      name: 'request_watchlist_v1',
+      sql: () => {
+        try { db.exec('ALTER TABLE discover_requests ADD COLUMN watchlist_on_available INTEGER NOT NULL DEFAULT 0'); } catch {}
+      },
+    },
   ].forEach(({ name, sql }) => {
    const already = db.prepare('SELECT 1 FROM migrations WHERE name = ?').get(name);
    if (!already) {
@@ -2930,8 +2948,8 @@ function saveUserSettings(userId, settings = {}) {
 function addDiscoverRequestWithStatus(userId, tmdbId, mediaType, title, service, seasonsCount, status = 'approved', seasonsArray = null, posterUrl = null, extra = {}) {
   // tmdb_id is NOT NULL; TVDB-only items (YouTube shows absent from TMDB) use sentinel 0 + tvdb_id
   const result = db.prepare(`
-    INSERT INTO discover_requests (user_id, tmdb_id, media_type, title, service, seasons_count, requested_at, status, seasons_json, poster_url, tvdb_id, downloader, youtube_json, is_follow, season_gated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO discover_requests (user_id, tmdb_id, media_type, title, service, seasons_count, requested_at, status, seasons_json, poster_url, tvdb_id, downloader, youtube_json, is_follow, season_gated, watchlist_on_available)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(String(userId), Number(tmdbId) || 0, mediaType, title, service,
          (typeof seasonsCount === 'number' && seasonsCount > 0) ? seasonsCount : 1,
          Math.floor(Date.now() / 1000),
@@ -2942,7 +2960,8 @@ function addDiscoverRequestWithStatus(userId, tmdbId, mediaType, title, service,
          extra.downloader || null,
          extra.youtube ? JSON.stringify(extra.youtube) : null,
          extra.isFollow ? 1 : 0,
-         extra.seasonGated ? 1 : 0);
+         extra.seasonGated ? 1 : 0,
+         extra.watchlistOnAvailable ? 1 : 0);
   return Number(result.lastInsertRowid);
 }
 
@@ -3903,6 +3922,27 @@ function getLibraryShowsForRequest(row) {
     WHERE type = 'show' AND ((? != 0 AND tmdb_id = ?) OR (? != 0 AND tvdb_id = ?))
   `).all(Number(row.tmdb_id) || 0, String(row.tmdb_id || ''), Number(row.tvdb_id) || 0, String(row.tvdb_id || ''))
     .map(rowToItem);
+}
+
+// Every library copy (either media server) of the title a request points at.
+function getLibraryItemsForRequest(row) {
+  if (row.media_type === 'tv') return getLibraryShowsForRequest(row);
+  if (!Number(row.tmdb_id)) return [];
+  return db.prepare("SELECT * FROM library_items WHERE type = 'movie' AND tmdb_id = ?")
+    .all(String(row.tmdb_id)).map(rowToItem);
+}
+
+// Available requests (since a unix time) not yet on the requester's watchlist.
+function getRequestsAwaitingWatchlist(since) {
+  return db.prepare(`
+    SELECT * FROM discover_requests
+    WHERE watchlist_on_available = 1 AND status != 'denied' AND notified_available_at >= ?
+    ORDER BY id ASC
+  `).all(Number(since));
+}
+
+function clearRequestWatchlistFlag(id) {
+  db.prepare('UPDATE discover_requests SET watchlist_on_available = 0 WHERE id = ?').run(Number(id));
 }
 
 function getUnnotifiedFulfilledRequests() {
@@ -5065,7 +5105,8 @@ module.exports = {
   addSearchClick, getRecentSearchClicks, getFolloweeLoved,
   getUserRequests,
   addDiscoverRequestWithStatus, updateRequest, getRequestById,
-  setRequestSubmitError, getActiveRequestsForTitle, pruneOrphanFollowers, requestIsAvailable, getLibraryShowsForRequest,
+  setRequestSubmitError, getActiveRequestsForTitle, pruneOrphanFollowers, requestIsAvailable, getLibraryShowsForRequest, getLibraryItemsForRequest,
+  getRequestsAwaitingWatchlist, clearRequestWatchlistFlag,
   createOrBundleNotification, getUnreadNotificationCount, getNotifications,
   markNotificationsRead, markAllNotificationsRead, deleteNotification, getNotificationById, getRecentReadNotifications,
   getUserNotificationPrefs, setUserNotificationPrefs, updateOwnUserSettings,

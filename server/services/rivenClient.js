@@ -234,6 +234,58 @@ function collectFolders(item) {
   return [...folders];
 }
 
+// The library symlinks Riven created for an item and its seasons/episodes.
+function collectSymlinkPaths(item) {
+  const paths = [];
+  const visit = (node) => {
+    if (node?.symlink_path) paths.push(node.symlink_path);
+    for (const child of node?.seasons || node?.episodes || []) visit(child);
+  };
+  visit(item);
+  return paths;
+}
+
+// Root of the symlink library, as Riven sees it (e.g. /mnt/debrid/library).
+async function getLibraryPath() {
+  const payload = await rivenFetch('GET', '/settings/get/symlink');
+  return String(payload?.symlink?.library_path || '').replace(/\/+$/, '') || null;
+}
+
+// Ids of every movie and show. Throws when paging skipped a row (Riven's
+// listing has no stable order, so rows can move between pages).
+async function listTitleIds() {
+  const ids = [];
+  for (const type of ['movie', 'show']) {
+    const seen = new Set();
+    let total = 0;
+    for (let page = 1; ; page++) {
+      const listing = await rivenFetch('GET', '/items', {
+        query: { type, limit: '1000', page: String(page), sort: 'title_asc' }, timeout: 120000,
+      });
+      for (const item of listing?.items || []) seen.add(item.id);
+      total = Number(listing?.total_items) || 0;
+      if (page >= (Number(listing?.total_pages) || 0)) break;
+    }
+    if (seen.size < total) throw new RivenError(`Riven listed ${seen.size} of ${total} ${type}s`, 0);
+    ids.push(...seen);
+  }
+  return ids;
+}
+
+// Full item tree by Riven id, or null when Riven no longer has it.
+async function getItemById(id) {
+  try {
+    return await rivenFetch('GET', `/items/${encodeURIComponent(id)}`);
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
+async function removeById(id) {
+  await rivenFetch('DELETE', '/items/remove', { query: { ids: id }, timeout: 180000 });
+}
+
 // Remove a movie/show from Riven entirely: /items/remove cancels its jobs,
 // deletes its library symlinks and drops it (with seasons and episodes) from
 // Riven's database, so Riven stops tracking it. The debrid torrent is NOT
@@ -243,7 +295,7 @@ async function removeByTmdb({ tmdbId, mediaType }) {
   const item = await getItemByTmdb(tmdbId, mediaType);
   if (!item) return null;
   const folders = collectFolders(item);
-  await rivenFetch('DELETE', '/items/remove', { query: { ids: item.id } });
+  await removeById(item.id);
   return { id: item.id, title: item.title || null, folders };
 }
 
@@ -265,5 +317,6 @@ module.exports = {
   DEFAULT_URL, RivenError,
   getRivenUrl, getRivenApiKey, getRdApiKey, isRivenEnabled, rivenFetch,
   getItemByTmdb, summarizeItem, resolveTargets, resetItems, resetByTmdb,
-  retrySeasonsByTmdb, collectFolders, removeByTmdb, getDebridAccount,
+  retrySeasonsByTmdb, collectFolders, collectSymlinkPaths, removeByTmdb, removeById,
+  getLibraryPath, listTitleIds, getItemById, getDebridAccount,
 };

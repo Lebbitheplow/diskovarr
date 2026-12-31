@@ -1,7 +1,10 @@
 // Deletion profile criteria evaluation. Criteria rows are { field, op, value }
 // AND-combined; exclusions are checked after a match. Pure functions over
-// library_items rows (rowToItem shape) + a ctx of cross-user watch stats —
-// no I/O here, which keeps the dry-run preview and the real run identical.
+// library_items rows (rowToItem shape) + a ctx of cross-user watch stats and
+// file paths — no I/O here, which keeps the dry-run preview and the real run
+// identical.
+
+const { isUnder } = require('./libraryFiles');
 
 const DAY = 86400;
 
@@ -58,6 +61,23 @@ function statsFor(item, ctx) {
   return (ctx.viewStatsShowFallback || {})[String(item.title || '').toLowerCase().trim()] || null;
 }
 
+// When the title last gained something to watch: for a show, its newest episode.
+function newestAddedAt(item, ctx) {
+  if (item.type !== 'show') return item.addedAt || 0;
+  return Math.max(item.addedAt || 0, item.lastEpisodeAddedAt || 0,
+    ctx.newestEpisodeAt?.get(String(item.ratingKey)) || 0);
+}
+
+// A profile limited to some library folders: 'inside' when every file of the
+// title is in one of them, 'mixed' when only some are, 'outside' otherwise.
+// Unknown files count as outside, so nothing is deleted on a guess.
+function locationOf(item, ctx, locations) {
+  const files = ctx.files?.get(String(item.ratingKey)) || [];
+  const inside = files.filter(f => locations.some(dir => isUnder(f, dir))).length;
+  if (inside === 0) return 'outside';
+  return inside === files.length ? 'inside' : 'mixed';
+}
+
 // Returns a human-readable reason string when the criterion matches, else null.
 function matchCriterion(item, ctx, { field, op, value }) {
   const now = ctx.now;
@@ -106,6 +126,12 @@ function matchCriterion(item, ctx, { field, op, value }) {
       const days = (now - item.addedAt) / DAY;
       return numOp(days, op, value) ? `added ${Math.floor(days)}d ago ${op} ${value}d` : null;
     }
+    case 'last_added_days_ago': {
+      const newest = newestAddedAt(item, ctx);
+      if (!newest) return null;
+      const days = (now - newest) / DAY;
+      return numOp(days, op, value) ? `${item.type === 'show' ? 'newest episode' : 'added'} ${Math.floor(days)}d ago` : null;
+    }
     case 'last_played_days_ago': {
       // "Not played in the last X days" — never-played counts as infinitely old
       const days = lastPlayedAt > 0 ? (now - lastPlayedAt) / DAY : Infinity;
@@ -116,8 +142,11 @@ function matchCriterion(item, ctx, { field, op, value }) {
       // lt/lte ("played within X days") requires an actual play
       return lastPlayedAt > 0 && numOp(days, op, value) ? `last played ${Math.floor(days)}d ago` : null;
     }
-    case 'never_played':
-      return (plays === 0) === (value === true || value === 'true') ? (plays === 0 ? 'never played' : 'has been played') : null;
+    case 'never_played': {
+      // Marked as watched counts too: it was seen before history was recorded
+      const played = plays > 0 || !!ctx.markedWatchedKeys?.has(String(item.ratingKey));
+      return played !== (value === true || value === 'true') ? (played ? 'has been played' : 'never played') : null;
+    }
     case 'plays': {
       return numOp(plays, op, value) ? `${plays} plays ${op} ${value}` : null;
     }
@@ -149,9 +178,11 @@ function isExcluded(item, ctx, exclusions, minAge) {
       && listOp(item.labels, 'contains', exclusions.labels)) {
     return 'has an excluded label';
   }
-  if (minAge > 0 && item.addedAt && (ctx.now - item.addedAt) / DAY < minAge) {
-    return `added less than ${minAge}d ago`;
+  const newest = newestAddedAt(item, ctx);
+  if (minAge > 0 && newest && (ctx.now - newest) / DAY < minAge) {
+    return newest > (item.addedAt || 0) ? `new episode less than ${minAge}d ago` : `added less than ${minAge}d ago`;
   }
+  if (ctx.playingKeys?.has(String(item.ratingKey))) return 'being watched right now';
   return null;
 }
 
@@ -171,12 +202,16 @@ function evaluateItem(profile, item, ctx) {
   const criteria = profile.criteria || [];
   if (criteria.length === 0) return null;
   if (item.type !== (profile.mediaType === 'show' ? 'show' : 'movie')) return null;
+  const locations = profile.locations || [];
+  const location = locations.length > 0 ? locationOf(item, ctx, locations) : 'inside';
+  if (location === 'outside') return null;
   const reasons = [];
   for (const criterion of criteria) {
     const reason = matchCriterion(item, ctx, criterion);
     if (!reason) return null;
     reasons.push(reason);
   }
+  if (location === 'mixed') return { excluded: 'also has files outside the selected folders' };
   const excluded = isExcluded(item, ctx, profile.exclusions || {}, minAgeFor(profile));
   return excluded ? { excluded } : { reasons };
 }
@@ -198,4 +233,4 @@ function evaluateProfile(profile, items, ctx) {
   return { matches, excluded };
 }
 
-module.exports = { evaluateProfile, evaluateItem, usesWatchData, matchCriterion, statsFor, DEFAULT_WATCH_MIN_AGE_DAYS };
+module.exports = { newestAddedAt, evaluateProfile, evaluateItem, usesWatchData, matchCriterion, statsFor, DEFAULT_WATCH_MIN_AGE_DAYS };
