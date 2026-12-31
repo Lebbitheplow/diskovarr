@@ -6,9 +6,8 @@
 // polling can't immediately re-request the item. Titles stored in Riven's own
 // library take deleteViaRiven instead, which touches nothing outside Riven.
 const db = require('../../db/database');
-const plexService = require('../plex');
 const { plexRequest } = require('./libraryFiles');
-const { refreshAndEmptyTrash } = require('./plexCleanup');
+const { refreshAndEmptyTrash, forgetLibraryKeys } = require('./plexCleanup');
 const rivenIndex = require('./rivenIndex');
 const pendingTorrents = require('./pendingTorrents');
 const tmdbService = require('../tmdb');
@@ -167,15 +166,6 @@ function cleanupRequests(item, titles = []) {
   return removed;
 }
 
-// Drop the cached row immediately (the next section resync would prune it
-// anyway) and flush the in-memory library cache. Archived first, so watch
-// history keeps the title's identity and runtime.
-function forgetLibraryItem(item) {
-  db.archiveLibraryItemsByKeys([String(item.ratingKey)]);
-  db.prepare('DELETE FROM library_items WHERE rating_key = ?').run(String(item.ratingKey));
-  try { plexService.invalidateCache(); } catch {}
-}
-
 /**
  * Delete a title that lives in Riven's library: its requests, its Riven entry
  * (which removes the symlinks) and the debrid torrents no other title uses.
@@ -220,7 +210,7 @@ async function deleteViaRiven(item, plan, index) {
       + (plan.sharedTorrents.length ? `, kept ${plan.sharedTorrents.length} other titles use` : ''));
   }
 
-  forgetLibraryItem(item);
+  forgetLibraryKeys([item.ratingKey]);
   logger.info(`[deletion] deleted "${item.title}" (${item.ratingKey}) via riven — ${notes.join('; ')}`);
   return { method: 'riven', notes, freedTorrents };
 }
@@ -269,7 +259,7 @@ async function deleteItem(item, profile, { index = null } = {}) {
   }
   cleanupRequests(item);
 
-  forgetLibraryItem(item);
+  forgetLibraryKeys([item.ratingKey]);
 
   logger.info(`[deletion] deleted "${item.title}" (${item.ratingKey}) via ${method}${notes.length ? ' — ' + notes.join('; ') : ''}`);
   return { method, notes };

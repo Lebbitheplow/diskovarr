@@ -357,6 +357,19 @@ describe('Plex rescan and trash', () => {
     expect(plexCleanup.pendingCount()).toBe(0)
   })
 
+  it('rides out Plex timeouts, and forgets titles a library sync stored again', async () => {
+    world.onRescan = () => {
+      markMissing('m1')
+      world.down = new Set(['plex.test'])
+      setTimeout(() => { world.down = new Set() }, 10)
+    }
+    expect(inLibrary('m1')).toBe(true)
+    const [result] = await run(['m1'])
+    expect(result).toMatchObject({ status: 'emptied', remaining: 0 })
+    expect(inLibrary('m1')).toBe(false)
+    expect(inLibrary('m2')).toBe(true)
+  })
+
   it('leaves the trash alone when Plex never notices, and keeps the titles queued', async () => {
     const [result] = await run(['m1'])
     expect(result).toMatchObject({ status: 'not_noticed', remaining: 1 })

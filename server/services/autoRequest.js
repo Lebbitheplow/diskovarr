@@ -213,8 +213,9 @@ async function syncList(listSource) {
       }
       const known = knownItems.get(libKey);
       // 'deleted' = a deletion profile removed this item from the library; never
-      // re-request it just because it is still on the external list.
-      if (known && known.status === 'deleted') { automation.upsertListItem({ ...base, status: 'deleted' }); summary.skipped++; continue; }
+      // re-request it just because an external list has it. That goes for lists
+      // it only joined later too, so the check is not limited to this one.
+      if (known?.status === 'deleted' || automation.wasDeletedByProfile(item.tmdbId, item.mediaType)) { automation.upsertListItem({ ...base, status: 'deleted' }); summary.skipped++; continue; }
       const stale = known && known.status === 'failed' ? failedListRequest(listSource.id, item, known) : null;
       // Already resent from the Queue (PUT /api/queue/:id cleared the linked
       // row's submit_error): settle the item instead of submitting it again

@@ -11,6 +11,7 @@
 // from a queue kept in settings, which survives a restart.
 
 const db = require('../../db/database');
+const plexService = require('../plex');
 const logger = require('../logger');
 const { plexRequest } = require('./libraryFiles');
 
@@ -78,16 +79,56 @@ async function foreignTrash(sectionId, type, ownKeys) {
   return { foreign, total };
 }
 
+// A large rescan keeps Plex busy enough to time out now and then.
+async function patiently(fn, pollMs, tries = 5) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= tries) throw e;
+      logger.warn(`[deletion] Plex is busy, trying again: ${e.message}`);
+      await sleep(pollMs);
+    }
+  }
+}
+
+/**
+ * Drop titles from Diskovarr's copy of the library (the next section sync would
+ * prune them anyway). Archived first, so watch history keeps their identity.
+ */
+function forgetLibraryKeys(keys) {
+  const list = keys.map(String);
+  if (list.length === 0) return;
+  db.archiveLibraryItemsByKeys(list);
+  const drop = db.prepare('DELETE FROM library_items WHERE rating_key = ?');
+  for (const key of list) drop.run(key);
+  try { plexService.invalidateCache(); } catch {}
+}
+
 async function cleanSection(sectionId, type, keys, timing) {
-  await plexRequest(`/library/sections/${sectionId}/refresh`);
+  await patiently(() => plexRequest(`/library/sections/${sectionId}/refresh`), timing.pollMs);
   logger.info(`[deletion] Plex rescan requested for section ${sectionId}, waiting for ${keys.length} title(s) to go missing`);
 
   const scanDeadline = Date.now() + timing.scanTimeoutMs;
-  let state;
+  const state = { listed: keys, trashed: [], removed: [] };
   for (;;) {
     await sleep(timing.pollMs);
-    state = await stateOf(keys, type);
-    if (state.listed.length === 0 || Date.now() >= scanDeadline) break;
+    let failure = null;
+    try {
+      // Only the ones still listed: there can be thousands
+      const now = await stateOf(state.listed, type);
+      state.listed = now.listed;
+      state.trashed.push(...now.trashed);
+      state.removed.push(...now.removed);
+    } catch (e) {
+      failure = e;
+      logger.warn(`[deletion] Plex did not answer, checking again: ${e.message}`);
+    }
+    if (state.listed.length === 0) break;
+    if (Date.now() >= scanDeadline) {
+      if (failure && state.trashed.length === 0) throw failure;
+      break;
+    }
   }
   const result = { sectionId, missing: state.trashed.length + state.removed.length, remaining: state.listed };
   if (state.trashed.length === 0) {
@@ -95,18 +136,22 @@ async function cleanSection(sectionId, type, keys, timing) {
     return { ...result, status: state.listed.length ? 'not_noticed' : 'emptied' };
   }
 
-  const { foreign, total } = await foreignTrash(sectionId, type, new Set(keys));
+  const { foreign, total } = await patiently(() => foreignTrash(sectionId, type, new Set(keys)), timing.pollMs);
   if (foreign > Math.max(HOLD_MIN, total * HOLD_SHARE)) {
     return { ...result, status: 'held', foreign, total, remaining: [...state.listed, ...state.trashed] };
   }
-  await plexRequest(`/library/sections/${sectionId}/emptyTrash`, { method: 'PUT' });
+  await patiently(() => plexRequest(`/library/sections/${sectionId}/emptyTrash`, { method: 'PUT' }), timing.pollMs);
 
   const emptyDeadline = Date.now() + timing.emptyTimeoutMs;
   let left = state.trashed;
   while (left.length > 0 && Date.now() < emptyDeadline) {
     await sleep(timing.pollMs);
-    const after = await stateOf(left, type);
-    left = [...after.trashed, ...after.listed];
+    try {
+      const after = await stateOf(left, type);
+      left = [...after.trashed, ...after.listed];
+    } catch (e) {
+      logger.warn(`[deletion] Plex did not answer, checking again: ${e.message}`);
+    }
   }
   return { ...result, status: left.length ? 'empty_incomplete' : 'emptied', foreign, remaining: [...state.listed, ...left] };
 }
@@ -131,6 +176,8 @@ async function drain(timing) {
     }
     const remaining = new Set(result.remaining);
     const mine = new Set(rows.map(r => r.ratingKey));
+    // A library sync during the rescan can have stored some of them again
+    forgetLibraryKeys([...mine].filter(key => !remaining.has(key)));
     writeQueue(readQueue().filter(r => !mine.has(r.ratingKey)
       || (remaining.has(r.ratingKey) && Date.now() - r.queuedAt < GIVE_UP_MS)));
     logger.info(`[deletion] Plex cleanup for section ${sectionId}: ${JSON.stringify({ ...result, remaining: remaining.size })}`);
@@ -187,4 +234,4 @@ function lastResult() {
   try { return JSON.parse(db.getSetting(RESULT_KEY, 'null')); } catch { return null; }
 }
 
-module.exports = { refreshAndEmptyTrash, processQueue, isBusy, pendingCount, lastResult };
+module.exports = { forgetLibraryKeys, refreshAndEmptyTrash, processQueue, isBusy, pendingCount, lastResult };

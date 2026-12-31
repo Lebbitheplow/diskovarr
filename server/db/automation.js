@@ -453,6 +453,20 @@ function getDueCandidates(profileId, matchedBefore, limit) {
   `).all(Number(profileId), Number(matchedBefore), Number(limit) || -1).map(candidateRow);
 }
 
+// Whether a deletion profile removed this title, whichever list it is on now:
+// its history says so, or a list that held it at the time does (which outlives
+// the profile and also covers other ids Riven knew it by).
+function wasDeletedByProfile(tmdbId, mediaType) {
+  const id = Number(tmdbId);
+  if (!id) return false;
+  return !!db.prepare(`
+    SELECT 1 FROM deletion_candidates WHERE status = 'deleted' AND tmdb_id = ? AND media_type = ?
+    UNION ALL
+    SELECT 1 FROM list_source_items WHERE status = 'deleted' AND tmdb_id = ? AND media_type = ?
+    LIMIT 1
+  `).get(String(id), mediaType === 'tv' ? 'show' : 'movie', id, mediaType === 'tv' ? 'tv' : 'movie');
+}
+
 function getCandidateById(id) {
   const r = db.prepare('SELECT * FROM deletion_candidates WHERE id = ?').get(Number(id));
   return r ? candidateRow(r) : null;
@@ -539,5 +553,5 @@ module.exports = {
   getCollectionListsForMedia, getListRequestUsage,
   upsertListItem, getListItems, getListItemsInOrder, countListItems,
   createDeletionProfile, getDeletionProfiles, getDeletionProfile, updateDeletionProfile, deleteDeletionProfile, getEnabledDeletionProfiles,
-  upsertCandidate, getCandidates, countCandidates, getDueCandidates, getCandidateById, setCandidateStatus, markCandidateIneligible, pruneStaleCandidates, getDeletionHistory,
+  upsertCandidate, getCandidates, countCandidates, getDueCandidates, wasDeletedByProfile, getCandidateById, setCandidateStatus, markCandidateIneligible, pruneStaleCandidates, getDeletionHistory,
 };

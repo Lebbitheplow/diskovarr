@@ -275,6 +275,9 @@ async function upsertLibraryKeys(ratingKeys) {
   const lastEpisodeAt = new Map(); // show key -> newest episode addedAt
 
   for (const item of await fetchMetadataBatch(ratingKeys.map(String), failed)) {
+    // In Plex's trash: a rescan also announces titles whose files are gone, and
+    // storing those would bring a deleted title back into the library
+    if (item.deletedAt) continue;
     if (item.type === 'movie' || item.type === 'show') {
       titles.set(String(item.ratingKey), item);
       continue;
@@ -292,7 +295,7 @@ async function upsertLibraryKeys(ratingKeys) {
   const showsToFetch = [...showSources.keys()].filter(key => !titles.has(key));
   const failedShows = [];
   for (const item of await fetchMetadataBatch(showsToFetch, failedShows)) {
-    if (item.type === 'show') titles.set(String(item.ratingKey), item);
+    if (item.type === 'show' && !item.deletedAt) titles.set(String(item.ratingKey), item);
   }
   for (const key of failedShows) failed.push(...showSources.get(key));
 
