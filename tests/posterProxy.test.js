@@ -147,6 +147,21 @@ describe('fetchImage', () => {
 
 // Per-user library access: a library row in a section the user can't reach on
 // the media server gets no art; non-row ids (episodes, collections) still do.
+describe('/api/poster for titles no longer in the library', () => {
+  it('serves the TMDB poster once Plex has dropped the title, also for a season', async () => {
+    db.upsertArchivedItem({ ratingKey: '9001', source: 'plex', type: 'show', title: 'Gone', year: 2000, tmdbId: '77', rowJson: null })
+    db.setTmdbCache(77, 'tv', { tmdbId: 77, posterUrl: 'https://image.tmdb.org/t/p/w342/gone.jpg' })
+    db.upsertWatchHistoryBatch([{ historyId: 'gone1', userId: 'u1', ratingKey: '9003', parentRatingKey: '9002', grandparentRatingKey: '9001', mediaType: 'episode', watchedAt: 1 }])
+    upstream = (url) => (url.startsWith(PLEX) ? new Response('gone', { status: 404 }) : image())
+    for (const key of ['9001', '9002']) {
+      const res = await get(poster(`/library/metadata/${key}/thumb/1`, 300))
+      expect(res.status).toBe(200)
+      expect(outbound.at(-1).url).toBe('https://image.tmdb.org/t/p/w342/gone.jpg')
+    }
+    expect((await get(poster('/library/metadata/4242/thumb/1'))).status).toBe(404)
+  })
+})
+
 describe('/api/poster library access', () => {
   const libraryAccess = nodeRequire('../server/services/libraryAccess/index.js')
 

@@ -30,7 +30,7 @@ const VALID_CRITERIA_FIELDS = [
   'audience_rating', 'critic_rating', 'content_rating', 'genre', 'actor', 'director',
   'writer', 'producer', 'country', 'collection', 'label', 'studio', 'edition',
   'runtime_minutes', 'year', 'video_resolution', 'file_size_gb', 'added_days_ago', 'last_added_days_ago',
-  'last_played_days_ago', 'never_played', 'plays',
+  'last_played_days_ago', 'watched_days_ago', 'never_played', 'plays',
 ];
 const VALID_OPS = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'contains', 'not_contains', 'in', 'not_in'];
 
@@ -354,7 +354,7 @@ router.post('/hubs/apply', async (req, res) => {
 // ── Deletion profiles ─────────────────────────────────────────────────────────
 
 const NUMERIC_FIELDS = [
-  'added_days_ago', 'last_added_days_ago', 'last_played_days_ago', 'plays', 'audience_rating', 'critic_rating',
+  'added_days_ago', 'last_added_days_ago', 'last_played_days_ago', 'watched_days_ago', 'plays', 'audience_rating', 'critic_rating',
   'runtime_minutes', 'year', 'file_size_gb',
 ];
 

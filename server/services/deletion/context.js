@@ -10,6 +10,7 @@ const historyIdentity = require('../historyIdentity');
 const rivenClient = require('../rivenClient');
 const libraryFiles = require('./libraryFiles');
 const rivenIndex = require('./rivenIndex');
+const evaluator = require('./evaluator');
 
 // The live key a remembered one stands for. A title that was removed and
 // re-added has a new rating key; its plays and watchlist entries still count.
@@ -54,12 +55,32 @@ function buildContext() {
   };
 }
 
+// When each title was last viewed according to Plex, across all accounts. It
+// knows plays Tautulli missed and when a title was marked as watched.
+async function loadPlexViews(ctx) {
+  if (!plexService.isConfigured()) return;
+  const json = await libraryFiles.plexRequest('/status/sessions/history/all?X-Plex-Container-Start=0&X-Plex-Container-Size=1000000');
+  if (!json?.MediaContainer) throw new Error('Plex sent no viewing history');
+  const byKey = new Map();
+  for (const view of json.MediaContainer.Metadata || []) {
+    const key = view.type === 'episode' ? /(\d+)$/.exec(view.grandparentKey || '')?.[1] : view.ratingKey;
+    if (key) byKey.set(String(key), Math.max(byKey.get(String(key)) || 0, Number(view.viewedAt) || 0));
+  }
+  ctx.plexViewedAt = new Map(byKey);
+  for (const [key, at] of byKey) {
+    const live = liveKey(key);
+    if (live) ctx.plexViewedAt.set(live, Math.max(ctx.plexViewedAt.get(live) || 0, at));
+  }
+}
+
 /**
- * Add file locations to ctx for profiles limited to certain folders. Throws
+ * Add to ctx what only the servers know: viewing dates for profiles that go by
+ * them, and file locations for profiles limited to certain folders. Throws
  * when Plex can't be read, or when Riven is enabled but can't say where its
  * library is: without that, a debrid title would be deleted the wrong way.
  */
-async function loadStorage(ctx, profiles) {
+async function loadServerData(ctx, profiles) {
+  if (profiles.some(evaluator.usesWatchDates)) await loadPlexViews(ctx);
   const paths = profiles.flatMap(p => p.locations || []);
   if (paths.length === 0) return ctx;
   const { files, newestEpisodeAt } = await libraryFiles.loadFilesForPaths(paths);
@@ -104,4 +125,4 @@ async function refreshLive(ctx) {
   Object.assign(ctx, buildContext(), { now: ctx.now });
 }
 
-module.exports = { buildContext, loadStorage, loadPlaying, refreshProtections, refreshLive, isRivenManaged };
+module.exports = { buildContext, loadServerData, loadPlaying, refreshProtections, refreshLive, isRivenManaged };

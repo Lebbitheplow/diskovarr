@@ -25,6 +25,7 @@ const FIELDS = [
   { value: 'added_days_ago', label: 'Added to library (days ago)', kind: 'number', unit: 'days', defaultOp: 'gt' },
   { value: 'last_added_days_ago', label: 'Newest addition or episode (days ago)', kind: 'number', unit: 'days', defaultOp: 'gt' },
   { value: 'last_played_days_ago', label: 'Not played in (days — includes never played)', kind: 'number', unit: 'days', defaultOp: 'gt' },
+  { value: 'watched_days_ago', label: 'Watched before, but not for (days)', kind: 'number', unit: 'days', defaultOp: 'gt' },
   { value: 'never_played', label: 'Never played', kind: 'bool' },
   { value: 'plays', label: 'Total plays (all users)', kind: 'number', defaultOp: 'lt' },
   { value: 'audience_rating', label: 'Audience rating (0–10)', kind: 'number', defaultOp: 'lt' },

@@ -526,7 +526,11 @@ async function buildDiscoverPools(userId, userToken, access) {
   // this user may access count: one held only in a library they can't see
   // stays a candidate (flagged restricted when served).
   // Requested items are NOT excluded — they appear as candidates with isRequested flag.
-  const isAlreadyHave = makeInLibraryCheck(db.getLibraryTmdbKeys(null, access), db.getLibraryTitleYearSet(null, access));
+  // Titles they watched that have since left the library are no news either.
+  const isInLibrary = makeInLibraryCheck(db.getLibraryTmdbKeys(null, access), db.getLibraryTitleYearSet(null, access));
+  const watchedTmdbKeys = db.getWatchedTmdbKeys(userId);
+  const isAlreadyHave = (tmdbId, mediaType, title, year) =>
+    watchedTmdbKeys.has(`${tmdbId}:${mediaType}`) || isInLibrary(tmdbId, mediaType, title, year);
 
   // ── Gather candidates ────────────────────────────────────────────────────
 

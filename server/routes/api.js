@@ -28,6 +28,7 @@ const searchCandidates = require('../services/searchCandidates');
 const dbWorker = require('../services/dbWorker');
 const seasonAvailability = require('../services/seasonAvailability');
 const posterUpstream = require('../services/posterUpstream');
+const { removedPosterUrl } = require('../services/removedPoster');
 const { fetchImage, ImageFetchError } = require('../services/imageFetch');
 const requestPolicy = require('../services/requestPolicy');
 const requestNotifications = require('../services/requestNotifications');
@@ -294,7 +295,11 @@ router.get('/poster', async (req, res) => {
       jellyfinUrl: kind === 'jellyfin' ? jellyfinService.getJellyfinUrl() : null,
     });
     if (!url) return res.status(404).send('Poster not found'); // media server not configured
-    const img = await fetchImage(url, { timeoutMs: 10000 });
+    const img = await fetchImage(url, { timeoutMs: 10000 }).catch(async (err) => {
+      const standIn = err.status === 404 ? await removedPosterUrl(posterPath) : null;
+      if (!standIn) throw err;
+      return fetchImage(standIn, { timeoutMs: 10000 });
+    });
     res.setHeader('Content-Type', img.contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     // Plex paths end in the item's update timestamp and most Jellyfin paths
@@ -4240,6 +4245,8 @@ router.post('/reviews', async (req, res) => {
     hasWatched = historyIdentity.hasWatchedInHistory(userId, mediaType,
       tmdbId != null ? { tmdbId: Number(tmdbId) } : { ratingKey: resolvedKey });
   }
+  // Marked as watched, never played here, and since removed from the library
+  if (!hasWatched && tmdbId != null) hasWatched = db.getWatchedTmdbKeys(userId).has(`${Number(tmdbId)}:${mediaType}`);
   if (!hasWatched || (tmdbId == null && !resolvedKey)) {
     return res.status(403).json({ error: 'You can only review content you have watched' });
   }

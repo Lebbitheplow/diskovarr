@@ -11,7 +11,7 @@ const executor = require('./executor');
 const plexCleanup = require('./plexCleanup');
 const pendingTorrents = require('./pendingTorrents');
 const rivenIndex = require('./rivenIndex');
-const { buildContext, loadStorage, loadPlaying, refreshProtections, refreshLive, isRivenManaged } = require('./context');
+const { buildContext, loadServerData, loadPlaying, refreshProtections, refreshLive, isRivenManaged } = require('./context');
 const logger = require('../logger');
 
 // A run that only reports may use a Riven index this old; deleting never does.
@@ -82,7 +82,7 @@ function candidateDetails(match, ctx) {
     reasons: match.reasons,
     fileSize: match.item.fileSize || null,
     addedAt: match.item.addedAt || null,
-    lastPlayedAt: stats ? stats.lastPlayedAt : 0,
+    lastPlayedAt: evaluator.lastWatchedAt(match.item, ctx),
     plays: stats ? stats.plays : 0,
     thumb: match.item.thumb || null,
     year: match.item.year || null,
@@ -137,9 +137,9 @@ async function previewProfile(profile) {
     return { error: 'This profile uses watch-history criteria but no watch history has synced yet (is Tautulli configured?)' };
   }
   try {
-    await loadStorage(ctx, [profile]);
+    await loadServerData(ctx, [profile]);
   } catch (e) {
-    return { error: `Could not read file locations: ${e.message}` };
+    return { error: `Could not read library data: ${e.message}` };
   }
   let result = evaluator.evaluateProfile(profile, getAllLibraryItems(), ctx);
   let torrentsPending = false;
@@ -207,6 +207,10 @@ function cleanUpMediaServers(items) {
           `${r.foreign} other items in this library are marked missing, which can mean a storage mount is offline. Check it, then empty the trash in Plex.`);
       } else if (r.status === 'not_noticed' || r.status === 'error') {
         notifyAdmins('Plex cleanup unfinished', `${r.remaining} deleted title(s) are still listed in Plex${r.error ? `: ${r.error}` : ''}. The next nightly run tries again.`);
+      } else if (r.remaining > 0) {
+        const more = r.remaining > r.remainingTitles.length ? ' and others' : '';
+        notifyAdmins('Deleted titles still in Plex',
+          `${r.remainingTitles.join(', ')}${more}: Plex still finds their files, so something was left behind in the library folder. The next nightly run looks again.`);
       }
     }
   }).catch(e => logger.warn(`[deletion] Plex cleanup failed: ${e.message}`));
@@ -227,7 +231,7 @@ async function executeCandidates(candidateIds, { ctx = null, index = null } = {}
   const profiles = new Map(open.map(c => [c.profileId, automation.getDeletionProfile(c.profileId)]));
   if (!ctx) {
     ctx = buildContext();
-    await loadStorage(ctx, [...profiles.values()].filter(Boolean));
+    await loadServerData(ctx, [...profiles.values()].filter(Boolean));
   }
   const sections = candidateSections();
   const items = new Map(open.map(c => [c.id, db.getLibraryItemByKey(c.ratingKey)]));
@@ -304,7 +308,7 @@ function approveCandidates(ids) {
     const ctx = buildContext();
     const profiles = [...new Set(ids.map(id => automation.getCandidateById(id)?.profileId).filter(Boolean))]
       .map(id => automation.getDeletionProfile(id)).filter(Boolean);
-    await loadStorage(ctx, profiles);
+    await loadServerData(ctx, profiles);
     await loadPlaying(ctx);
     return executeCandidates(ids, { ctx });
   }).then(
@@ -347,13 +351,13 @@ async function runEnabled(profiles, allowDelete) {
 
   setPhase('evaluating');
   const ctx = buildContext();
-  let storageError = null;
+  let serverDataError = null;
   try {
-    await loadStorage(ctx, profiles);
+    await loadServerData(ctx, profiles);
     if (deleting) await loadPlaying(ctx);
   } catch (e) {
-    storageError = `could not read file locations: ${e.message}`;
-    holdDeletes = holdDeletes || storageError;
+    serverDataError = `could not read library data: ${e.message}`;
+    holdDeletes = holdDeletes || serverDataError;
   }
 
   const items = getAllLibraryItems();
@@ -362,7 +366,7 @@ async function runEnabled(profiles, allowDelete) {
   for (const profile of profiles) {
     let error = null;
     if (evaluator.usesWatchData(profile) && !ctx.watchHistoryAvailable) error = 'watch history unavailable — profile skipped';
-    else if (storageError && profile.locations.length > 0) error = storageError;
+    else if (serverDataError && (profile.locations.length > 0 || evaluator.usesWatchDates(profile))) error = serverDataError;
     if (error) {
       runSummary[profile.id] = { error };
       logger.warn(`[deletion] profile "${profile.name}" skipped: ${error}`);

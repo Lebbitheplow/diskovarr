@@ -54,7 +54,7 @@ function archivedItem(a) {
 
 // { item, ratingKey, live } for a history key, or null when nothing is known.
 // `ratingKey` is the live item's key when the title is still in the library
-// (possibly under a new key), else the archived key.
+// (possibly under a new key), else its newest archived key.
 function resolveEntity(ratingKey) {
   if (ratingKey == null || ratingKey === '') return null;
   const key = String(ratingKey);
@@ -71,7 +71,11 @@ function resolveEntity(ratingKey) {
     const raw = db.getLibraryItemByTmdbId(a.tmdb_id, mt, a.source) || db.getLibraryItemByTmdbId(a.tmdb_id, mt);
     if (raw) return { item: db.rowToItem(raw), ratingKey: String(raw.rating_key), live: true };
   }
-  return { item: archivedItem(a), ratingKey: key, live: false };
+  // Not in the library: one title is one entity, whichever of its keys was played
+  const same = (a.tmdb_id && db.getNewestArchivedItem(a.tmdb_id, a.type, a.source))
+    || (a.alias_of && db.getArchivedItem(a.alias_of)) || a;
+  const row = same.matched_by === 'unmatched' ? a : same;
+  return { item: archivedItem(row), ratingKey: String(row.rating_key), live: false };
 }
 
 // Every key (live, archived, aliased) that carries one identity.

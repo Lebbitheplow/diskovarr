@@ -52,13 +52,21 @@ function stringOp(actual, op, value) {
 // so a deleted-then-re-added title (fresh Plex key) misses the key join and
 // would look never-played — fall back to the title-keyed maps in that case.
 function statsFor(item, ctx) {
-  const byKey = ctx.viewStats[String(item.ratingKey)];
-  if (byKey) return byKey;
-  if (item.type === 'movie') {
-    const key = `${String(item.title || '').toLowerCase().trim()}|${item.year || ''}`;
-    return (ctx.viewStatsMovieFallback || {})[key] || null;
-  }
-  return (ctx.viewStatsShowFallback || {})[String(item.title || '').toLowerCase().trim()] || null;
+  return ctx.viewStats[String(item.ratingKey)] || statsByTitle(item, ctx);
+}
+
+function statsByTitle(item, ctx) {
+  const title = String(item.title || '').toLowerCase().trim();
+  if (item.type === 'movie') return (ctx.viewStatsMovieFallback || {})[`${title}|${item.year || ''}`] || null;
+  return (ctx.viewStatsShowFallback || {})[title] || null;
+}
+
+// The latest sign that anyone watched a title, 0 for none: recorded plays under
+// this key or this title, and what Plex itself remembers (ctx.plexViewedAt).
+// Taking the latest of them can only postpone a deletion.
+function lastWatchedAt(item, ctx) {
+  return Math.max(statsFor(item, ctx)?.lastPlayedAt || 0, statsByTitle(item, ctx)?.lastPlayedAt || 0,
+    ctx.plexViewedAt?.get(String(item.ratingKey)) || 0);
 }
 
 // When the title last gained something to watch: for a show, its newest episode.
@@ -83,7 +91,9 @@ function matchCriterion(item, ctx, { field, op, value }) {
   const now = ctx.now;
   const stats = statsFor(item, ctx);
   const plays = stats ? stats.plays : 0;
-  const lastPlayedAt = stats ? stats.lastPlayedAt : 0;
+  // "Watched within X days" needs a play of this very title; "not watched for
+  // X days" is held back by any sign of one
+  const lastPlayedAt = op === 'lt' || op === 'lte' ? (stats ? stats.lastPlayedAt : 0) : lastWatchedAt(item, ctx);
 
   if (LIST_FIELDS[field]) {
     return listOp(item[LIST_FIELDS[field]], op, value)
@@ -142,6 +152,13 @@ function matchCriterion(item, ctx, { field, op, value }) {
       // lt/lte ("played within X days") requires an actual play
       return lastPlayedAt > 0 && numOp(days, op, value) ? `last played ${Math.floor(days)}d ago` : null;
     }
+    case 'watched_days_ago': {
+      // Only titles someone has watched. One marked as watched on an unknown
+      // date matches nothing.
+      if (!lastPlayedAt) return null;
+      const days = (now - lastPlayedAt) / DAY;
+      return numOp(days, op, value) ? `last watched ${Math.floor(days)}d ago` : null;
+    }
     case 'never_played': {
       // Marked as watched counts too: it was seen before history was recorded
       const played = plays > 0 || !!ctx.markedWatchedKeys?.has(String(item.ratingKey));
@@ -155,7 +172,9 @@ function matchCriterion(item, ctx, { field, op, value }) {
   }
 }
 
-const WATCH_FIELDS = new Set(['last_played_days_ago', 'never_played', 'plays']);
+const WATCH_FIELDS = new Set(['last_played_days_ago', 'watched_days_ago', 'never_played', 'plays']);
+// Fields that go by the date of the last viewing
+const WATCH_DATE_FIELDS = new Set(['last_played_days_ago', 'watched_days_ago']);
 
 // Watch-based profiles with no explicit min-age exclusion get this floor, so a
 // freshly added title can't be deleted before anyone had a chance to watch it.
@@ -164,6 +183,10 @@ const DEFAULT_WATCH_MIN_AGE_DAYS = 14;
 
 function usesWatchData(profile) {
   return (profile.criteria || []).some(c => WATCH_FIELDS.has(c.field));
+}
+
+function usesWatchDates(profile) {
+  return (profile.criteria || []).some(c => WATCH_DATE_FIELDS.has(c.field));
 }
 
 function isExcluded(item, ctx, exclusions, minAge) {
@@ -233,4 +256,6 @@ function evaluateProfile(profile, items, ctx) {
   return { matches, excluded };
 }
 
-module.exports = { newestAddedAt, evaluateProfile, evaluateItem, usesWatchData, matchCriterion, statsFor, DEFAULT_WATCH_MIN_AGE_DAYS };
+module.exports = {
+  newestAddedAt, evaluateProfile, evaluateItem, usesWatchData, usesWatchDates, matchCriterion, statsFor, lastWatchedAt, DEFAULT_WATCH_MIN_AGE_DAYS,
+};

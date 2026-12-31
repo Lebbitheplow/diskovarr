@@ -1543,6 +1543,13 @@ function getArchivedKeysByTmdbId(tmdbId, mediaType) {
     .all(String(tmdbId), type).map(r => String(r.rating_key));
 }
 
+// The newest archived row of a title, which can have left the library more than
+// once under different keys.
+function getNewestArchivedItem(tmdbId, type, source) {
+  return db.prepare(`SELECT * FROM library_item_archive WHERE tmdb_id = ? AND type = ? AND source = ?
+    ORDER BY archived_at DESC, rating_key DESC LIMIT 1`).get(String(tmdbId), type, source) || null;
+}
+
 // Archived keys that alias (point at) a live item.
 function getArchivedAliasKeys(liveKey) {
   return db.prepare('SELECT rating_key FROM library_item_archive WHERE alias_of = ?')
@@ -1662,7 +1669,13 @@ function getLastPlayAt(userId) {
 const stmtReplaceWatched = db.prepare(
   'INSERT OR REPLACE INTO user_watched (user_id, rating_key, synced_at, source) VALUES (?, ?, ?, ?)'
 );
-const stmtClearWatchedBySource = db.prepare('DELETE FROM user_watched WHERE user_id = ? AND source = ?');
+// A server stops listing a title once it is deleted there. That says nothing
+// about whether it was watched or rated, so rows of removed titles are kept.
+const notRemoved = (table) => `(EXISTS (SELECT 1 FROM library_items li WHERE li.rating_key = ${table}.rating_key)
+  OR NOT EXISTS (SELECT 1 FROM library_item_archive a WHERE a.rating_key = ${table}.rating_key))`;
+const stmtClearWatchedBySource = db.prepare(
+  `DELETE FROM user_watched WHERE user_id = ? AND source = ? AND ${notRemoved('user_watched')}`
+);
 
 // Clear-then-insert, scoped to one source so the Plex and Jellyfin watched syncs
 // can't wipe each other's rows for a linked (canonical) user.
@@ -1676,9 +1689,36 @@ function replaceWatchedBatch(userId, ratingKeys, source = 'plex') {
   });
 }
 
+// Includes the current key of a title that was watched, removed and added again.
+// CROSS JOIN pins the join order: this runs on most page requests, and the
+// planner otherwise starts from the whole library.
+const stmtWatchedKeys = db.prepare(`
+  SELECT rating_key FROM user_watched WHERE user_id = ?1
+  UNION
+  SELECT li.rating_key FROM user_watched uw
+    CROSS JOIN library_item_archive a ON a.rating_key = uw.rating_key
+    CROSS JOIN library_items li ON li.tmdb_id = a.tmdb_id AND li.type = a.type AND +li.source = a.source
+    WHERE uw.user_id = ?1
+  UNION
+  SELECT li.rating_key FROM user_watched uw
+    CROSS JOIN library_item_archive a ON a.rating_key = uw.rating_key
+    CROSS JOIN library_items li ON li.rating_key = a.alias_of
+    WHERE uw.user_id = ?1
+`);
 function getWatchedKeysFromDb(userId) {
-  const rows = db.prepare('SELECT rating_key FROM user_watched WHERE user_id = ?').all(String(userId));
-  return new Set(rows.map(r => r.rating_key));
+  return new Set(stmtWatchedKeys.all(String(userId)).map(r => r.rating_key));
+}
+
+// "<tmdbId>:<movie|tv>" of everything a user watched, in the library or not.
+function getWatchedTmdbKeys(userId) {
+  const rows = db.prepare(`
+    SELECT i.tmdb_id, i.type FROM user_watched uw JOIN library_items i ON i.rating_key = uw.rating_key
+      WHERE uw.user_id = ?1 AND i.tmdb_id IS NOT NULL
+    UNION
+    SELECT a.tmdb_id, a.type FROM user_watched uw JOIN library_item_archive a ON a.rating_key = uw.rating_key
+      WHERE uw.user_id = ?1 AND a.tmdb_id IS NOT NULL
+  `).all(String(userId));
+  return new Set(rows.map(r => `${r.tmdb_id}:${r.type === 'show' ? 'tv' : 'movie'}`));
 }
 
 // ── Watch history (cached Tautulli history) ─────────────────────────────────────
@@ -2403,7 +2443,7 @@ function upsertUserRatings(userId, ratings, source = 'plex') {
 // never touched.
 function replaceUserRatings(userId, ratings, source) {
   withTransaction(() => {
-    db.prepare('DELETE FROM user_ratings WHERE user_id = ? AND source = ?').run(String(userId), source);
+    db.prepare(`DELETE FROM user_ratings WHERE user_id = ? AND source = ? AND ${notRemoved('user_ratings')}`).run(String(userId), source);
     for (const { ratingKey, userRating } of ratings) {
       stmtUpsertUserRating.run(String(userId), String(ratingKey), userRating, source);
     }
@@ -5071,10 +5111,10 @@ module.exports = {
   upsertJellyfinUser, seedJellyfinUser, resolveCanonicalUserId, getKnownUserById, getLinkedJellyfinRow,
   getJellyfinUsers, linkJellyfinAccount, unlinkJellyfinAccount, mergeUserData, enforceOneJellyfinLinkPerUser, setPreferredSource,
   upsertManyItems, pruneLibrarySectionItems, getLibraryItemsFromDb, getLibraryItemsBySource, getLibraryItemByKey,
-  upsertArchivedItem, archiveLibraryRows, archiveLibraryItemsByKeys, getArchivedItem, getArchivedKeysByTmdbId, getArchivedAliasKeys, rowToItem,
+  upsertArchivedItem, archiveLibraryRows, archiveLibraryItemsByKeys, getArchivedItem, getArchivedKeysByTmdbId, getNewestArchivedItem, getArchivedAliasKeys, rowToItem,
   getLibraryItemByKeyFor, withTransaction,
   updateItemDetailFields, updateLastEpisodeAdded, getItemsNeedingDetailSync,
-  replaceWatchedBatch, getWatchedKeysFromDb,
+  replaceWatchedBatch, getWatchedKeysFromDb, getWatchedTmdbKeys,
   upsertWatchHistoryBatch, queryWatchHistory, getWatchHistoryUsers, getWatchHistoryCount,
   upsertUserRatings, replaceUserRatings, getUserRatingsFromDb,
   getSyncTime, setSyncTime,

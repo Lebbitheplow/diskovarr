@@ -204,6 +204,12 @@ async function buildPreferenceProfile(userId, libraryMap) {
     return historyItemCache.get(ratingKey);
   };
 
+  // A rating stays with the key it was given under; its title may have a newer one
+  for (const [key, rating] of [...userRatings]) {
+    const item = historyItem(key);
+    if (item && !userRatings.has(item.ratingKey)) userRatings.set(item.ratingKey, rating);
+  }
+
   // Count how many times each item was watched (re-watch detection)
   const watchCounts = new Map();
   for (const e of history) watchCounts.set(e.rating_key, (watchCounts.get(e.rating_key) || 0) + 1);
@@ -330,7 +336,7 @@ async function buildPreferenceProfile(userId, libraryMap) {
   const dismissalPenaltyDirs      = new Map();
   const dismissalPenaltyActors    = new Map();
   for (const key of db.getDismissals(userId)) {
-    const item = libraryMap.get(key);
+    const item = historyItem(key);
     if (!item) continue;
     for (const g of item.genres)    dismissalPenaltyGenres.set(g,  (dismissalPenaltyGenres.get(g)  || 0) + 1);
     for (const d of item.directors) dismissalPenaltyDirs.set(d,    (dismissalPenaltyDirs.get(d)    || 0) + 1);
@@ -357,7 +363,7 @@ async function buildPreferenceProfile(userId, libraryMap) {
     }
   };
   for (const key of db.getDismissals(userId)) {
-    const item = libraryMap.get(key);
+    const item = historyItem(key);
     if (!item) continue;
     const cachedTmdb = item.tmdbId
       ? db.getTmdbCache(item.tmdbId, item.type === 'movie' ? 'movie' : 'tv')

@@ -242,6 +242,26 @@ describe('deletion evaluator', () => {
     expect(matches.map(m => m.item.ratingKey)).toEqual(['unseen'])
   })
 
+  it('watched_days_ago matches only titles someone watched, and long enough ago', () => {
+    const profile = { mediaType: 'movie', criteria: [{ field: 'watched_days_ago', op: 'gt', value: 180 }], exclusions: {} }
+    const play = (days) => ({ lastPlayedAt: NOW - days * 86400, plays: 1 })
+    const keys = ['never', 'recent', 'old', 'marked-undated', 'marked-old', 'plex-recent', 'rewatched']
+    const items = keys.map(ratingKey => makeItem({ ratingKey, title: ratingKey }))
+    const ctx = {
+      ...baseCtx,
+      viewStats: { recent: play(20), old: play(400), 'plex-recent': play(400), rewatched: play(400) },
+      // Watched again under another key (re-added, or on another server)
+      viewStatsMovieFallback: { 'rewatched|2015': play(10) },
+      markedWatchedKeys: new Set(['marked-undated', 'marked-old']),
+      // Plex's own record: a play Tautulli missed, and a title marked as watched
+      plexViewedAt: new Map([['plex-recent', NOW - 5 * 86400], ['marked-old', NOW - 300 * 86400]]),
+    }
+    const { matches } = evaluator.evaluateProfile(profile, items, ctx)
+    expect(matches.map(m => m.item.ratingKey)).toEqual(['old', 'marked-old'])
+    expect(matches[0].reasons).toEqual(['last watched 400d ago'])
+    expect(evaluator.usesWatchData(profile)).toBe(true)
+  })
+
   it('last_added_days_ago keeps an old show with a recent episode', () => {
     const profile = { mediaType: 'show', criteria: [{ field: 'last_added_days_ago', op: 'gt', value: 90 }], exclusions: {} }
     const day = (n) => NOW - n * 86400

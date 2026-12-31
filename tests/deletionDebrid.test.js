@@ -94,6 +94,7 @@ function respond(url, method) {
         { key: '2', type: 'show', title: 'TV', Location: [{ path: `${PLEX_LIB}/shows` }] },
       ] } }]
     }
+    if (u.pathname === '/status/sessions/history/all') return world.noHistory ? [500, {}] : [200, { MediaContainer: { Metadata: world.views || [] } }]
     if (u.pathname === '/status/sessions') return [200, { MediaContainer: { Metadata: world.playing.map(ratingKey => ({ type: 'movie', ratingKey })) } }]
     if (u.pathname.endsWith('/refresh')) { world.rescans++; world.onRescan?.(); return [200, {}] }
     if (u.pathname.endsWith('/emptyTrash')) { world.emptied++; world.plex = world.plex.filter(p => !p.deletedAt); return [200, {}] }
@@ -135,7 +136,7 @@ function respond(url, method) {
 
 beforeEach(() => {
   calls = []
-  for (const table of ['deletion_profiles', 'library_items', 'watch_history', 'watchlist', 'user_watched', 'discover_requests']) db.prepare(`DELETE FROM ${table}`).run()
+  for (const table of ['deletion_profiles', 'library_items', 'watch_history', 'watchlist', 'user_watched', 'user_ratings', 'reviews', 'library_item_archive', 'discover_requests']) db.prepare(`DELETE FROM ${table}`).run()
   for (const [k, v] of Object.entries({
     plex_url: 'http://plex.test', plex_token: 't', riven_enabled: '1', riven_url: 'http://riven.test', riven_api_key: 'k',
     radarr_enabled: '1', radarr_url: 'http://radarr.test', radarr_api_key: 'r', sonarr_enabled: '1', sonarr_url: 'http://sonarr.test', sonarr_api_key: 's',
@@ -164,7 +165,70 @@ const deletedMagnets = () => calls.filter(c => c.url.includes('/magnet/delete'))
 const writes = () => calls.filter(c => c.method !== 'GET')
 const inLibrary = (key) => !!db.getLibraryItemByKey(key)
 
+describe('titles watched long ago', () => {
+  const watchedProfile = () => createProfile({
+    name: 'watched', criteria: [{ field: 'last_added_days_ago', op: 'gt', value: 90 }, { field: 'watched_days_ago', op: 'gt', value: 180 }],
+  })
+  const DAY = 86400
+  const played = (n, daysAgo) => db.prepare(`INSERT INTO watch_history (history_id, user_id, rating_key, title, year, media_type, watched_at, duration, percent_complete, watched_status)
+    VALUES (?, 'u', ?, ?, 2000, 'movie', ?, 6000, 100, 'complete')`).run(`w${n}`, `m${n}`, `Movie ${n}`, NOW - daysAgo * DAY)
+
+  it('deletes them, and keeps their plays, watched marks, ratings and reviews', async () => {
+    setup({ movies: [movie(1), movie(2), movie(3), movie(4)] })
+    played(1, 190); played(2, 30); played(4, 190)
+    world.views = [{ type: 'movie', ratingKey: 'm4', viewedAt: NOW - 2 * DAY }] // Tautulli missed this one
+    db.replaceWatchedBatch('u', ['m1', 'm2'])
+    db.replaceUserRatings('u', [{ ratingKey: 'm1', userRating: 9 }], 'plex')
+    db.createReview({ userId: 'u', mediaType: 'movie', tmdbId: 1001, ratingKey: null, title: 'Movie 1', year: 2000, rating: 4.5, reviewText: '', spoiler: false, rewatch: false, watchedDate: NOW })
+    const id = watchedProfile()
+
+    expect((await deletionService.runProfiles())[id]).toMatchObject({ matched: 1, deleted: 1 })
+    expect(['m1', 'm2', 'm3', 'm4'].map(inLibrary)).toEqual([false, true, true, true])
+
+    // The next sync no longer hears about the title from Plex
+    db.replaceWatchedBatch('u', ['m2'])
+    db.replaceUserRatings('u', [], 'plex')
+    expect(db.prepare("SELECT COUNT(*) c FROM watch_history WHERE rating_key = 'm1'").get().c).toBe(1)
+    expect([...db.getWatchedKeysFromDb('u')].sort()).toEqual(['m1', 'm2'])
+    expect(db.getUserRatingsFromDb('u').get('m1')).toBe(9)
+    expect(db.getReview('u', 'movie', 1001).rating).toBe(4.5)
+    expect(db.getWatchedTmdbKeys('u').has('1001:movie')).toBe(true)
+
+    // Added again under a new key: still watched, and not deleted again at once
+    db.upsertManyItems([{ ...libraryRow({ ...movie(1), key: 'm9' }, 'movie'), addedAt: NOW }])
+    expect(db.getWatchedKeysFromDb('u').has('m9')).toBe(true)
+    expect(db.getWatchedKeysFromDb('someone-else').has('m9')).toBe(false)
+  })
+
+  it('a mark on a title still in the library is cleared when Plex no longer reports it', () => {
+    setup({ movies: [movie(1)] })
+    db.replaceWatchedBatch('u', ['m1'])
+    db.replaceWatchedBatch('u', [])
+    expect(db.getWatchedKeysFromDb('u').size).toBe(0)
+  })
+
+  it('deletes nothing while Plex cannot say when titles were viewed', async () => {
+    setup({ movies: [movie(1)] })
+    played(1, 400)
+    world.noHistory = true
+    const id = watchedProfile()
+    expect((await deletionService.runProfiles())[id].error).toMatch(/could not read library data/)
+    expect(inLibrary('m1')).toBe(true)
+  })
+})
+
 describe('nightly debrid cleanup', () => {
+  it('tells the admins which deleted titles Plex still has files for', async () => {
+    setup({ movies: [movie(1)] })
+    executor.refreshAndEmptyTrash.mockResolvedValue([{ sectionId: '1', status: 'emptied', missing: 3, remaining: 1, remainingTitles: ['Movie 1'] }])
+    const notices = vi.spyOn(db, 'createOrBundleNotification').mockReturnValue(1)
+    vi.spyOn(db, 'getPrivilegedUserIds').mockReturnValue(['admin'])
+    createProfile()
+    await deletionService.runProfiles()
+    await vi.waitFor(() => expect(notices.mock.calls.map(([n]) => n.title)).toContain('Deleted titles still in Plex'))
+    expect(notices.mock.calls.find(([n]) => n.title === 'Deleted titles still in Plex')[0].body).toMatch(/^Movie 1: /)
+  })
+
   it('removes an old unwatched movie from Riven and AllDebrid, and its requests first', async () => {
     setup({ movies: [movie(1, { rivenTmdb: 9001 })] })
     db.addDiscoverRequestWithStatus('u', 1001, 'movie', 'Movie 1', 'riven', 1, 'approved', null, null)
@@ -372,7 +436,7 @@ describe('Plex rescan and trash', () => {
 
   it('leaves the trash alone when Plex never notices, and keeps the titles queued', async () => {
     const [result] = await run(['m1'])
-    expect(result).toMatchObject({ status: 'not_noticed', remaining: 1 })
+    expect(result).toMatchObject({ status: 'not_noticed', remaining: 1, remainingTitles: ['Movie 1'] })
     expect(world.emptied).toBe(0)
     expect(plexCleanup.pendingCount()).toBe(1)
   })

@@ -156,6 +156,8 @@ async function cleanSection(sectionId, type, keys, timing) {
   return { ...result, status: left.length ? 'empty_incomplete' : 'emptied', foreign, remaining: [...state.listed, ...left] };
 }
 
+const titleOf = (key) => (db.getLibraryItemByKey(key) || db.getArchivedItem(key))?.title || key;
+
 let running = null;
 
 async function drain(timing) {
@@ -181,7 +183,7 @@ async function drain(timing) {
     writeQueue(readQueue().filter(r => !mine.has(r.ratingKey)
       || (remaining.has(r.ratingKey) && Date.now() - r.queuedAt < GIVE_UP_MS)));
     logger.info(`[deletion] Plex cleanup for section ${sectionId}: ${JSON.stringify({ ...result, remaining: remaining.size })}`);
-    results.push({ ...result, remaining: remaining.size });
+    results.push({ ...result, remaining: remaining.size, remainingTitles: [...remaining].slice(0, 10).map(titleOf) });
   }
   if (results.length > 0) {
     db.setSetting(RESULT_KEY, JSON.stringify({ at: Math.floor(Date.now() / 1000), sections: results }));
