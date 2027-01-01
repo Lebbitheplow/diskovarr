@@ -1752,6 +1752,10 @@ img {
   padding: 0 10px 10px;
   pointer-events: none;
 }
+/* The Watchlist/Blacklist Remove buttons live in that panel, so opt back in. */
+.card-info :is(.bl-remove-btn, .wl-remove-btn) {
+  pointer-events: auto;
+}
 
 .card-title {
   font-size: 0.83rem;
