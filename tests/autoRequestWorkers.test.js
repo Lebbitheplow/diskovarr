@@ -68,6 +68,29 @@ describe('monitored-list auto-request retries (F16)', () => {
     expect(db.prepare('SELECT COUNT(*) AS c FROM discover_requests WHERE tmdb_id = 885533').get().c).toBe(1)
   })
 
+  it('never requests a title a deletion profile removed, even on a list it joins later', async () => {
+    const submit = vi.spyOn(h.api, 'submitRequestToService').mockResolvedValue(undefined)
+    const profileId = automation.createDeletionProfile({ name: 'cleanup', mode: 'auto', mediaType: 'movie', criteria: [] })
+    const remove = (tmdbId, mediaType) => {
+      automation.upsertCandidate({ profileId, ratingKey: `gone-${mediaType}-${tmdbId}`, tmdbId, title: 'Gone', mediaType, status: 'matched' })
+      const { id } = automation.getCandidates({ profileId }).find(c => c.ratingKey === `gone-${mediaType}-${tmdbId}`)
+      automation.setCandidateStatus(id, 'deleted', { deleteMethod: 'riven' })
+    }
+    remove(885533, 'movie')
+    const listId = makeList('Joined later')
+    expect(await autoRequest.syncList(automation.getListSource(listId))).toMatchObject({ requested: 0, skipped: 1 })
+    expect(submit).not.toHaveBeenCalled()
+    expect(automation.getListItems(listId)[0].status).toBe('deleted')
+
+    // The list row remembers it after the profile and its history are gone
+    automation.deleteDeletionProfile(profileId)
+    expect(await autoRequest.syncList(automation.getListSource(makeList('Third list')))).toMatchObject({ requested: 0 })
+    // A show with the same TMDB number is another title
+    expect(automation.wasDeletedByProfile(885533, 'tv')).toBe(false)
+    db.prepare("DELETE FROM list_source_items WHERE tmdb_id = 885533").run()
+    expect(automation.wasDeletedByProfile(885533, 'movie')).toBe(false)
+  })
+
   it('settles a failed item the Queue already resent instead of posting it again', async () => {
     const listId = makeList('Resent list')
     let radarrUp = false

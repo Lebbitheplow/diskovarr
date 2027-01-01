@@ -290,8 +290,11 @@ function countListItems(listId, status) {
 function profileRow(r) {
   let criteria = [];
   let exclusions = {};
+  let locations = [];
   try { criteria = JSON.parse(r.criteria_json || '[]'); } catch {}
   try { exclusions = JSON.parse(r.exclusions_json || '{}'); } catch {}
+  // Unreadable folders must not turn into "every folder"
+  try { locations = JSON.parse(r.locations_json || '[]'); } catch { locations = ['\0']; }
   return {
     id: r.id,
     name: r.name,
@@ -300,6 +303,8 @@ function profileRow(r) {
     mediaType: r.media_type,
     criteria,
     exclusions,
+    // Library folders this profile may delete from; empty = every folder
+    locations,
     gracePeriodDays: r.grace_period_days,
     maxDeletionsPerRun: r.max_deletions_per_run,
     arrImportExclusion: !!r.arr_import_exclusion,
@@ -308,19 +313,25 @@ function profileRow(r) {
   };
 }
 
-function createDeletionProfile({ name, enabled, mode, mediaType, criteria, exclusions, gracePeriodDays, maxDeletionsPerRun, arrImportExclusion }) {
+// 0 = no limit; anything unusable falls back to a cautious 10.
+function deletionLimit(value) {
+  const n = parseInt(value);
+  return Number.isInteger(n) && n >= 0 ? n : 10;
+}
+
+function createDeletionProfile({ name, enabled, mode, mediaType, criteria, exclusions, locations, gracePeriodDays, maxDeletionsPerRun, arrImportExclusion }) {
   const result = db.prepare(`
     INSERT INTO deletion_profiles
-      (name, enabled, mode, media_type, criteria_json, exclusions_json,
+      (name, enabled, mode, media_type, criteria_json, exclusions_json, locations_json,
        grace_period_days, max_deletions_per_run, arr_import_exclusion)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     String(name), enabled === false ? 0 : 1,
     ['dry_run', 'review', 'auto'].includes(mode) ? mode : 'dry_run',
     mediaType === 'show' ? 'show' : 'movie',
-    JSON.stringify(criteria || []), JSON.stringify(exclusions || {}),
+    JSON.stringify(criteria || []), JSON.stringify(exclusions || {}), JSON.stringify(locations || []),
     Math.max(0, parseInt(gracePeriodDays) || 0),
-    Math.max(1, parseInt(maxDeletionsPerRun) || 10),
+    deletionLimit(maxDeletionsPerRun),
     arrImportExclusion === false ? 0 : 1
   );
   return Number(result.lastInsertRowid);
@@ -347,8 +358,9 @@ function updateDeletionProfile(id, fields) {
   if (fields.mediaType !== undefined) { updates.push('media_type = ?'); params.push(fields.mediaType === 'show' ? 'show' : 'movie'); }
   if (fields.criteria !== undefined) { updates.push('criteria_json = ?'); params.push(JSON.stringify(fields.criteria || [])); }
   if (fields.exclusions !== undefined) { updates.push('exclusions_json = ?'); params.push(JSON.stringify(fields.exclusions || {})); }
+  if (fields.locations !== undefined) { updates.push('locations_json = ?'); params.push(JSON.stringify(fields.locations || [])); }
   if (fields.gracePeriodDays !== undefined) { updates.push('grace_period_days = ?'); params.push(Math.max(0, parseInt(fields.gracePeriodDays) || 0)); }
-  if (fields.maxDeletionsPerRun !== undefined) { updates.push('max_deletions_per_run = ?'); params.push(Math.max(1, parseInt(fields.maxDeletionsPerRun) || 10)); }
+  if (fields.maxDeletionsPerRun !== undefined) { updates.push('max_deletions_per_run = ?'); params.push(deletionLimit(fields.maxDeletionsPerRun)); }
   if (fields.arrImportExclusion !== undefined) { updates.push('arr_import_exclusion = ?'); params.push(fields.arrImportExclusion ? 1 : 0); }
   if (updates.length === 0) return;
   updates.push('updated_at = ?');
@@ -385,14 +397,18 @@ function candidateRow(r) {
 }
 
 // A candidate skipped at execution time because it no longer qualified (see
-// markCandidateIneligible) — the one terminal state a later match reopens.
+// markCandidateIneligible): a later match reopens it.
 const REOPENABLE = `(deletion_candidates.status = 'dismissed'
   AND json_extract(deletion_candidates.details_json, '$.ineligible') = 1)`;
+// So does a failed deletion (a service was down), until it has failed this often.
+const MAX_ATTEMPTS = 5;
+const RETRYABLE = `(deletion_candidates.status = 'failed' AND deletion_candidates.attempts < ${MAX_ATTEMPTS})`;
 
 // Upsert a current match. Preserves first_matched_at (grace-period anchor) and never
-// downgrades terminal states — deleted/dismissed/failed rows are history, not matches.
-// The exception is a row skipped as ineligible: matching again reopens it with a
-// fresh grace anchor, so it needs a new review/grace period before deletion.
+// downgrades terminal states — deleted/dismissed rows are history, not matches.
+// The exceptions: a row skipped as ineligible reopens with a fresh grace anchor,
+// so it needs a new review/grace period before deletion, and a failed one reopens
+// with its old anchor to be tried again.
 function upsertCandidate({ profileId, ratingKey, tmdbId, title, mediaType, status, details }) {
   db.prepare(`
     INSERT INTO deletion_candidates (profile_id, rating_key, tmdb_id, title, media_type, status, details_json)
@@ -401,7 +417,7 @@ function upsertCandidate({ profileId, ratingKey, tmdbId, title, mediaType, statu
       title = excluded.title,
       details_json = excluded.details_json,
       first_matched_at = CASE WHEN ${REOPENABLE} THEN unixepoch() ELSE deletion_candidates.first_matched_at END,
-      status = CASE WHEN deletion_candidates.status IN ('matched', 'pending_review') OR ${REOPENABLE}
+      status = CASE WHEN deletion_candidates.status IN ('matched', 'pending_review') OR ${REOPENABLE} OR ${RETRYABLE}
                     THEN excluded.status ELSE deletion_candidates.status END
   `).run(
     Number(profileId), String(ratingKey), tmdbId ? String(tmdbId) : null,
@@ -421,6 +437,36 @@ function getCandidates({ profileId, status, limit = 500 } = {}) {
   return db.prepare(sql).all(...params).map(candidateRow);
 }
 
+function countCandidates({ profileId, status }) {
+  return db.prepare('SELECT COUNT(*) AS c FROM deletion_candidates WHERE profile_id = ? AND status = ?')
+    .get(Number(profileId), String(status)).c;
+}
+
+// Matches whose grace period is over, longest in the library first. Titles that
+// failed before go last, so they can't use up every run's allowance.
+// limit 0 = all of them.
+function getDueCandidates(profileId, matchedBefore, limit) {
+  return db.prepare(`
+    SELECT * FROM deletion_candidates
+    WHERE profile_id = ? AND status = 'matched' AND first_matched_at <= ?
+    ORDER BY attempts, json_extract(details_json, '$.addedAt'), id LIMIT ?
+  `).all(Number(profileId), Number(matchedBefore), Number(limit) || -1).map(candidateRow);
+}
+
+// Whether a deletion profile removed this title, whichever list it is on now:
+// its history says so, or a list that held it at the time does (which outlives
+// the profile and also covers other ids Riven knew it by).
+function wasDeletedByProfile(tmdbId, mediaType) {
+  const id = Number(tmdbId);
+  if (!id) return false;
+  return !!db.prepare(`
+    SELECT 1 FROM deletion_candidates WHERE status = 'deleted' AND tmdb_id = ? AND media_type = ?
+    UNION ALL
+    SELECT 1 FROM list_source_items WHERE status = 'deleted' AND tmdb_id = ? AND media_type = ?
+    LIMIT 1
+  `).get(String(id), mediaType === 'tv' ? 'show' : 'movie', id, mediaType === 'tv' ? 'tv' : 'movie');
+}
+
 function getCandidateById(id) {
   const r = db.prepare('SELECT * FROM deletion_candidates WHERE id = ?').get(Number(id));
   return r ? candidateRow(r) : null;
@@ -437,7 +483,8 @@ function setCandidateStatus(id, status, { deleteMethod, error } = {}) {
   params.push(Number(id));
   db.prepare(`
     UPDATE deletion_candidates
-    SET status = ?, deleted_at = COALESCE(?, deleted_at), delete_method = COALESCE(?, delete_method)${detailsUpdate}
+    SET status = ?, deleted_at = COALESCE(?, deleted_at), delete_method = COALESCE(?, delete_method),
+        attempts = attempts + ${status === 'failed' ? 1 : 0}${detailsUpdate}
     WHERE id = ?
   `).run(...params);
 }
@@ -506,5 +553,5 @@ module.exports = {
   getCollectionListsForMedia, getListRequestUsage,
   upsertListItem, getListItems, getListItemsInOrder, countListItems,
   createDeletionProfile, getDeletionProfiles, getDeletionProfile, updateDeletionProfile, deleteDeletionProfile, getEnabledDeletionProfiles,
-  upsertCandidate, getCandidates, getCandidateById, setCandidateStatus, markCandidateIneligible, pruneStaleCandidates, getDeletionHistory,
+  upsertCandidate, getCandidates, countCandidates, getDueCandidates, wasDeletedByProfile, getCandidateById, setCandidateStatus, markCandidateIneligible, pruneStaleCandidates, getDeletionHistory,
 };

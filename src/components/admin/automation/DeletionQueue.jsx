@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { adminAutomation } from '../../../services/adminApi'
+import DeletionStatus from './DeletionStatus'
 
 function formatDate(ts) {
   return ts ? new Date(ts * 1000).toLocaleString() : '—'
@@ -33,6 +34,7 @@ function CandidateRow({ candidate, selected, onSelect, selectable, t }) {
         <span className="library-item-count" style={{ display: 'block' }}>
           {(details.reasons || []).join('; ')}
           {gb(details.fileSize) && <> · {gb(details.fileSize)}</>}
+          {details.torrents > 0 && <> · {details.torrents} {t('debrid torrents')}</>}
           {details.plays > 0 && <> · {details.plays} {t('plays')}</>}
         </span>
         <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
@@ -52,6 +54,8 @@ export default function DeletionQueue({ onToast }) {
   const [history, setHistory] = useState([])
   const [selected, setSelected] = useState(new Set())
   const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState(null)
+  const [approving, setApproving] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -71,6 +75,29 @@ export default function DeletionQueue({ onToast }) {
 
   useEffect(() => { load() }, [load])
 
+  // An approved batch is deleted in the background: follow it to its result
+  useEffect(() => {
+    if (!approving) return undefined
+    const timer = setInterval(async () => {
+      try {
+        const { data } = await adminAutomation.getDeletionStatus()
+        setStatus(data)
+        if (data.activity) return
+        setApproving(false)
+        setBusy(false)
+        const result = data.lastApproval
+        if (result?.error) onToast(result.error, 'error')
+        else if (result) {
+          // Skipped = no longer eligible when re-checked (e.g. watchlisted since); reasons land in history
+          const extra = [result.failed && `${result.failed} failed`, result.skipped && `${result.skipped} skipped (no longer eligible)`].filter(Boolean).join(', ')
+          onToast(t('Deleted {{n}} item(s){{failed}}', { n: result.deleted, failed: extra ? `, ${extra}` : '' }), result.failed ? 'error' : 'success')
+        }
+        load()
+      } catch { /* server busy: ask again */ }
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [approving, load, onToast, t])
+
   const toggleSelect = (id) => {
     setSelected(prev => {
       const next = new Set(prev)
@@ -82,18 +109,14 @@ export default function DeletionQueue({ onToast }) {
   const handleApprove = async () => {
     const ids = [...selected]
     if (ids.length === 0) return
-    if (!window.confirm(t('Permanently delete {{n}} item(s) from the library and disk?', { n: ids.length }))) return
+    if (!window.confirm(t('Permanently delete {{n}} item(s) from the library and their storage?', { n: ids.length }))) return
     setBusy(true)
     try {
-      const { data } = await adminAutomation.approveCandidates(ids)
-      // Skipped = no longer eligible when re-checked (e.g. watchlisted since); reasons land in history
-      const extra = [data.failed && `${data.failed} failed`, data.skipped && `${data.skipped} skipped (no longer eligible)`].filter(Boolean).join(', ')
-      onToast(t('Deleted {{n}} item(s){{failed}}', { n: data.deleted, failed: extra ? `, ${extra}` : '' }), data.failed ? 'error' : 'success')
-      load()
+      await adminAutomation.approveCandidates(ids)
+      setApproving(true)
     } catch (e) {
-      onToast(e.message || 'Deletion failed', 'error')
-    } finally {
       setBusy(false)
+      onToast(e.message || 'Deletion failed', 'error')
     }
   }
 
@@ -130,6 +153,7 @@ export default function DeletionQueue({ onToast }) {
             </div>
           )}
         </div>
+        {approving && <DeletionStatus status={status} />}
         {pending.length === 0 && <p style={{ color: 'var(--text-muted)' }}>{t('Nothing awaiting review.')}</p>}
         <div className="library-list">
           {pending.map(c => (

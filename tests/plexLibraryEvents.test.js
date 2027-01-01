@@ -57,6 +57,14 @@ describe('upsertLibraryKeys', () => {
     expect(again.items).toHaveLength(2)
   })
 
+  it('does not store a title that is in the Plex trash', async () => {
+    library.set('10', show({ deletedAt: 500 }))
+    library.set('20', { ...library.get('20'), deletedAt: 500 })
+    library.set('12', { ...episode('12', 300), deletedAt: 500 })
+    expect(await plex.upsertLibraryKeys(['10', '11', '12', '20'])).toMatchObject({ new: false, items: [] })
+    expect(db.getLibraryItemByKey('10') || db.getLibraryItemByKey('20')).toBeFalsy()
+  })
+
   it('tells a new episode from a changed title', async () => {
     await plex.upsertLibraryKeys(['12'])
     library.set('10', show({ leafCount: 6 }))

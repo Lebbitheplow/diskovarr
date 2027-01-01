@@ -12,6 +12,7 @@ const { Resvg } = require('@resvg/resvg-js');
 const db = require('../db/database');
 const plexService = require('./plex');
 const posterUpstream = require('./posterUpstream');
+const { removedPosterUrl } = require('./removedPoster');
 const { fetchImage } = require('./imageFetch');
 
 // ── Fonts (loaded once) ──────────────────────────────────────────────────────
@@ -75,8 +76,11 @@ async function fetchAsDataUri(src) {
       }
       if (!url) return null;
     }
-    const { contentType, body } = await fetchImage(url, {
-      headers, timeoutMs: 8000, maxBytes: CARD_IMAGE_MAX_BYTES, crossOriginRedirects,
+    const limits = { timeoutMs: 8000, maxBytes: CARD_IMAGE_MAX_BYTES };
+    const { contentType, body } = await fetchImage(url, { headers, crossOriginRedirects, ...limits }).catch(async (err) => {
+      const standIn = err.status === 404 ? await removedPosterUrl(src) : null;
+      if (!standIn) throw err;
+      return fetchImage(standIn, limits);
     });
     return `data:${contentType};base64,${body.toString('base64')}`;
   } catch {

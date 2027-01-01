@@ -12,6 +12,7 @@ const tmdbService = require('../services/tmdb');
 const tmdbIntegration = require('../services/tmdbIntegration');
 const tautulliService = require('../services/tautulli');
 const jellyfinService = require('../services/jellyfin');
+const watchlistService = require('../services/watchlist');
 const historyIdentity = require('../services/historyIdentity');
 const overseerrService = require('../services/overseerr');
 const reviewFeed = require('../services/reviewFeed');
@@ -27,6 +28,7 @@ const searchCandidates = require('../services/searchCandidates');
 const dbWorker = require('../services/dbWorker');
 const seasonAvailability = require('../services/seasonAvailability');
 const posterUpstream = require('../services/posterUpstream');
+const { removedPosterUrl } = require('../services/removedPoster');
 const { fetchImage, ImageFetchError } = require('../services/imageFetch');
 const requestPolicy = require('../services/requestPolicy');
 const requestNotifications = require('../services/requestNotifications');
@@ -293,7 +295,11 @@ router.get('/poster', async (req, res) => {
       jellyfinUrl: kind === 'jellyfin' ? jellyfinService.getJellyfinUrl() : null,
     });
     if (!url) return res.status(404).send('Poster not found'); // media server not configured
-    const img = await fetchImage(url, { timeoutMs: 10000 });
+    const img = await fetchImage(url, { timeoutMs: 10000 }).catch(async (err) => {
+      const standIn = err.status === 404 ? await removedPosterUrl(posterPath) : null;
+      if (!standIn) throw err;
+      return fetchImage(standIn, { timeoutMs: 10000 });
+    });
     res.setHeader('Content-Type', img.contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     // Plex paths end in the item's update timestamp and most Jellyfin paths
@@ -406,38 +412,18 @@ router.post('/watchlist/add', (req, res) => {
     return;
   }
 
-  const isOwner = userId === db.getOwnerUserId();
-  const usePlaylist = isOwner && db.getAdminWatchlistMode() === 'playlist';
   db.addToWatchlistDb(userId, ratingKey);
   res.json({ success: true });
 
   // Unlinked Jellyfin identities have no Plex token — the local row is enough.
   if (!userToken && !serverToken) return;
 
-  if (usePlaylist) {
-    // Admin: sync to server playlist (needed for pd_zurg watchlist monitoring)
-    const plexToken = serverToken || userToken;
-    plexService.addToWatchlist(plexToken, String(ratingKey))
-      .then(() => Promise.all([
-        plexService.getWatchlist(plexToken),
-        plexService.resolvePlaylistKey(String(ratingKey)),
-      ]))
-      .then(([playlist, playlistKey]) => {
-        if (!playlist.playlistId) return;
-        const item = playlist.items.find(i => i.ratingKey === playlistKey);
-        if (item) db.updateWatchlistPlexIds(userId, ratingKey, playlist.playlistId, item.playlistItemId);
-        console.log(`Plex playlist synced for user ${userId}: added ratingKey ${ratingKey}`);
-      })
-      .catch(err => console.warn(`Plex playlist add failed for user ${userId}:`, err.message));
-  } else {
-    // All other users (and admin in watchlist mode): add to plex.tv Watchlist
-    plexService.addToPlexTvWatchlist(userToken, String(ratingKey))
-      .then(guid => {
-        db.updateWatchlistPlexGuid(userId, ratingKey, guid);
-        console.log(`Plex.tv watchlist synced for user ${userId}: added ratingKey ${ratingKey} (guid ${guid})`);
-      })
-      .catch(err => console.warn(`Plex.tv watchlist add failed for user ${userId}:`, err.message));
-  }
+  watchlistService.pushAdd({ userId, ratingKey, source: 'plex', userToken, serverToken })
+    .then(ids => {
+      watchlistService.recordPush(userId, ratingKey, ids);
+      console.log(`Plex watchlist synced for user ${userId}: added ratingKey ${ratingKey}`);
+    })
+    .catch(err => console.warn(`Plex watchlist add failed for user ${userId}:`, err.message));
 });
 
 // POST /api/watchlist/remove
@@ -2377,7 +2363,7 @@ router.post('/request', async (req, res) => {
   if (!db.isDiscoverEnabled() || !db.hasTmdbKey()) {
     return res.status(403).json({ error: 'Discover feature not enabled' });
   }
-  const { tmdbId, mediaType, title, year, service, seasons, downloader, youtube } = req.body;
+  const { tmdbId, mediaType, title, service, seasons, downloader, youtube, watchlistOnAvailable } = req.body;
   const tvdbId = Number(req.body.tvdbId) || null;
   // TVDB-only items (YouTube shows absent from TMDB) are valid TV requests
   if ((!tmdbId && !(tvdbId && mediaType === 'tv')) || !mediaType || !service) {
@@ -2398,8 +2384,11 @@ router.post('/request', async (req, res) => {
   if (tmdbId && !/^\d+$/.test(String(tmdbId))) {
     return res.status(400).json({ error: 'Invalid tmdbId' });
   }
+  if (watchlistOnAvailable !== undefined && typeof watchlistOnAvailable !== 'boolean') {
+    return res.status(400).json({ error: 'Invalid watchlistOnAvailable' });
+  }
 
-  const { id: userId, token: userToken } = req.session.plexUser;
+  const { id: userId } = req.session.plexUser;
 
   // Policy (direct-service access, season-accurate quota, duplicate refusal),
   // approval, submission and notifications live in services/requestPolicy so
@@ -2419,6 +2408,7 @@ router.post('/request', async (req, res) => {
       youtube,
       privileged: requestPolicy.isPrivilegedSession(req.session),
       access: req.libraryAccess,
+      watchlistOnAvailable: watchlistOnAvailable === true,
     });
   } catch (err) {
     if (err instanceof requestPolicy.RequestError) {
@@ -2430,34 +2420,6 @@ router.post('/request', async (req, res) => {
     return res.status(500).json({ error: 'Request failed: ' + err.message });
   }
   if (result.status === 'pending') return res.json({ success: true, pending: true });
-
-  // Add the item to the user's native Plex.tv Watchlist so they can track it
-  // in the Plex app while waiting for the download.
-  const watchlistMode = db.getAdminWatchlistMode();
-  const ownerUserId = db.getOwnerUserId();
-  const isOwnerInPlaylistMode = watchlistMode === 'playlist' && userId === ownerUserId;
-
-  // Unlinked Jellyfin identities have no plex.tv token to watchlist with.
-  if (!isOwnerInPlaylistMode && userToken) {
-    fetch(`https://discover.provider.plex.tv/library/search?query=${encodeURIComponent(title || '')}&limit=10&X-Plex-Token=${userToken}`, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    })
-      .then(r => r.ok ? r.json() : null)
-      .then(async data => {
-        const hits = data?.MediaContainer?.SearchResult || [];
-        const hit = hits.find(h => {
-          const guids = h.Metadata?.Guid || [];
-          const hasTmdb = guids.some(g => g.id === `tmdb://${tmdbId}`);
-          const titleMatch = h.Metadata?.title === title && String(h.Metadata?.year) === String(year);
-          return hasTmdb || titleMatch;
-        });
-        if (!hit?.Metadata?.ratingKey) return;
-        const plexGuid = String(hit.Metadata.ratingKey);
-        await plexService.addToPlexTvWatchlistByGuid(userToken, plexGuid);
-      })
-      .catch(() => {});
-  }
 
   res.json({ success: true });
 });
@@ -4283,6 +4245,8 @@ router.post('/reviews', async (req, res) => {
     hasWatched = historyIdentity.hasWatchedInHistory(userId, mediaType,
       tmdbId != null ? { tmdbId: Number(tmdbId) } : { ratingKey: resolvedKey });
   }
+  // Marked as watched, never played here, and since removed from the library
+  if (!hasWatched && tmdbId != null) hasWatched = db.getWatchedTmdbKeys(userId).has(`${Number(tmdbId)}:${mediaType}`);
   if (!hasWatched || (tmdbId == null && !resolvedKey)) {
     return res.status(403).json({ error: 'You can only review content you have watched' });
   }

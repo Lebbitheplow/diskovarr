@@ -46,6 +46,13 @@ describe('library archive', () => {
     expect(identity.resolveEntity('100')).toMatchObject({ live: true, ratingKey: '200' })
   })
 
+  it('treats a removed title played under several keys as one', () => {
+    for (const key of ['100', '200']) { addItem(key); db.deleteLibraryItems('1') }
+    const ents = ['100', '200'].map(k => identity.resolveEntity(k))
+    expect(ents.map(e => e.live)).toEqual([false, false])
+    expect(ents[0].ratingKey).toBe(ents[1].ratingKey)
+  })
+
   it('archives on section deletion and keeps a TMDB id a later listing drops', () => {
     addItem('100')
     db.deleteLibraryItems('1')
@@ -133,6 +140,28 @@ describe('reviews of titles no longer in the library', () => {
     const body = { mediaType: 'movie', tmdbId: 949, title: 'Heat', rating: 4.5, watchedDate: T }
     expect((await h.call('POST', '/api/reviews', { body, user: 'alice' })).status).toBe(200)
     expect((await h.call('POST', '/api/reviews', { body, user: 'bob' })).status).toBe(403)
+  })
+
+  it('reviews a removed title the user had only marked as watched', async () => {
+    addItem('100')
+    db.replaceWatchedBatch('carol', ['100'])
+    db.pruneLibrarySectionItems('1', ['x'])
+    db.replaceWatchedBatch('carol', [])
+    const body = { mediaType: 'movie', tmdbId: 949, title: 'Heat', rating: 4, watchedDate: T }
+    expect((await h.call('POST', '/api/reviews', { body, user: 'carol' })).status).toBe(200)
+  })
+
+  it('Wrapped keeps a removed show’s year and genres, as one title', () => {
+    const wrapped = h.nodeRequire('../../server/services/wrappedStats.js')
+    for (const key of ['700', '701']) { addItem(key, { title: 'Old Show', type: 'show', year: 1998, tmdb: '70', genres: ['Western'] }); db.deleteLibraryItems('1') }
+    db.upsertWatchHistoryBatch(['700', '701'].map((k, i) => play({
+      ratingKey: `ep${i}`, grandparentRatingKey: k, mediaType: 'episode', parentTitle: 'Old Show', title: `Ep ${i}`, year: null,
+      watchedAt: Math.floor(new Date(2025, 5, 1 + i).getTime() / 1000),
+    })))
+    wrapped.computeWrappedYear(2025)
+    const payload = JSON.parse(db.prepare("SELECT payload FROM wrapped_stats WHERE year = 2025 AND user_id = 'alice'").get().payload)
+    expect(payload.topShows.byPlays).toMatchObject([{ title: 'Old Show', year: 1998, plays: 2 }])
+    expect(payload.genres[0].name).toBe('Western')
   })
 
   it('reviews a no-TMDB title by its rating key (#43) and serves per-title eligibility', async () => {

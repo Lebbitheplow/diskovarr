@@ -591,8 +591,11 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     logger.warn('Periodic rec pre-warm failed:', err.message)
   ), 25 * 60 * 1000)
 
-  // Sync Plex.tv watchlists every 30 min
-  setInterval(() => plexService.syncAllUserWatchlists()
+  // Sync Plex.tv watchlists every 30 min, after retrying requested titles that
+  // could not be watchlisted when they became available
+  setInterval(() => require('./services/watchlist').addAvailableRequests()
+    .catch(err => logger.warn('Requested-title watchlist add failed:', err.message))
+    .then(() => plexService.syncAllUserWatchlists())
     .catch(err => logger.warn('Periodic watchlist sync failed:', err.message)),
     30 * 60 * 1000
   )
@@ -756,16 +759,10 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     try { movieNight.runNightReminders(); } catch (err) { logger.warn('Movie night reminders failed:', err.message) }
   }, 15 * 60 * 1000)
 
-  // Automation: deletion profiles. Daily, plus a startup evaluation ~5 min after
-  // boot (needs library + watch history synced). No-ops with no enabled profiles;
-  // only profiles in 'auto' mode ever delete anything.
-  const deletionService = require('./services/deletion')
-  setTimeout(() => deletionService.runProfiles()
-    .catch(err => logger.warn('Deletion profile run failed:', err.message)), 5 * 60 * 1000)
-  setInterval(() => deletionService.runProfiles()
-    .catch(err => logger.warn('Deletion profile run failed:', err.message)),
-    24 * 60 * 60 * 1000
-  )
+  // Automation: deletion profiles. Evaluated ~5 min after boot (needs library +
+  // watch history synced), deleted from only at the nightly hour. No-ops with no
+  // enabled profiles; only profiles in 'auto' mode ever delete anything.
+  require('./services/deletion/schedule').start()
 
   // Keep the public review feed cache warm (matches its 5-min TTL)
   setInterval(() => reviewFeed.warmFeedCacheJob(), reviewFeed.FEED_CACHE_TTL)

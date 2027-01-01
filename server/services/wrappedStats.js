@@ -124,7 +124,11 @@ function resolveDriftedPlays(plays) {
       p.li_genres = JSON.stringify(ent.item.genres || []);
       continue;
     }
-    if (ent && !p.li_genres) p.li_genres = JSON.stringify(ent.item.genres || []);
+    if (ent) {
+      p.entity_key = String(ent.ratingKey);
+      p.li_year = p.li_year || ent.item.year || null;
+      if (!p.li_genres) p.li_genres = JSON.stringify(ent.item.genres || []);
+    }
     const isShow = p.media_type === 'episode';
     const title = (isShow ? p.parent_title : p.title) || '';
     if (!title) continue;

@@ -90,7 +90,7 @@ Diskovarr is the central hub for discovering, managing, and automating your medi
 ### <img src="docs/icons/automation.svg" width="20" alt=""> Automation &amp; Monitoring
 
 * **Auto-request profiles** — define rules that automatically request content from your watchlist, recommendations, or other sources
-* **Auto-delete profiles** — set criteria-based deletion rules for content no longer needed
+* **Auto-delete profiles** — set criteria-based deletion rules for content no longer needed, limited to the library folders you pick. Titles from Riven are removed from the debrid account too, and Plex's trash is emptied afterwards
 * **Monitoring profiles** — track specific content, genres, or franchises and trigger actions when conditions are met
 * **Library lifecycle management** — automate the full content lifecycle from discovery through acquisition to removal
 
@@ -109,7 +109,7 @@ Diskovarr is the central hub for discovering, managing, and automating your medi
 Personalized recommendations in four carousels — **Top Picks, Movies, TV Shows, Anime** — scored from your Tautulli watch history. Each section is a paginated 2-row carousel with a ↺ shuffle button. Scores factor in genre, director, cast, studio, decade, and star ratings. Cards show reason tags ("Because you like Sci-Fi", "Directed by X") and open a full detail modal with poster, Rotten Tomatoes scores, cast/director credits, and watchlist/dismiss actions.
 
 ### <img src="docs/icons/requests.svg" width="20" alt=""> Requests
-Content not yet in your Plex library, scored by the same preference engine. Requires a free TMDB API key and at least one request service (Overseerr, Radarr, or Sonarr). Cards show why each title was recommended; the Request button routes to whichever service is enabled. Unreleased titles are automatically excluded. When a requested title appears in the library, the requester gets a bell notification plus optional Discord and Pushover delivery.
+Content not yet in your Plex library, scored by the same preference engine. Requires a free TMDB API key and at least one request service (Overseerr, Radarr, or Sonarr). Cards show why each title was recommended; the Request button routes to whichever service is enabled. Unreleased titles are automatically excluded. When a requested title appears in the library, the requester gets a bell notification plus optional Discord and Pushover delivery, and the title is added to their watchlist unless they unticked that box in the request dialog.
 
 ### <img src="docs/icons/filter.svg" width="20" alt=""> Filter (Diskovarr View)
 Full library browser with filters for type, decade, genre, minimum rating, and sort order. Watched items are always included and shown with a green checkmark badge on their poster.

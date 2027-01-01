@@ -9,6 +9,10 @@ const autoRequest = require('../services/autoRequest');
 const plexCollections = require('../services/plexCollections');
 const plexHubs = require('../services/plexHubs');
 const deletionService = require('../services/deletion');
+const deletionSchedule = require('../services/deletion/schedule');
+const plexService = require('../services/plex');
+const libraryFiles = require('../services/deletion/libraryFiles');
+const rivenClient = require('../services/rivenClient');
 const tmdbService = require('../services/tmdb');
 const logger = require('../services/logger');
 const { normalizeMonthDay } = require('../services/collectionPolicy');
@@ -25,8 +29,8 @@ const VALID_MEDIA_TYPES = ['all', 'movie', 'tv'];
 const VALID_CRITERIA_FIELDS = [
   'audience_rating', 'critic_rating', 'content_rating', 'genre', 'actor', 'director',
   'writer', 'producer', 'country', 'collection', 'label', 'studio', 'edition',
-  'runtime_minutes', 'year', 'video_resolution', 'file_size_gb', 'added_days_ago',
-  'last_played_days_ago', 'never_played', 'plays',
+  'runtime_minutes', 'year', 'video_resolution', 'file_size_gb', 'added_days_ago', 'last_added_days_ago',
+  'last_played_days_ago', 'watched_days_ago', 'never_played', 'plays',
 ];
 const VALID_OPS = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'contains', 'not_contains', 'in', 'not_in'];
 
@@ -349,6 +353,11 @@ router.post('/hubs/apply', async (req, res) => {
 
 // ── Deletion profiles ─────────────────────────────────────────────────────────
 
+const NUMERIC_FIELDS = [
+  'added_days_ago', 'last_added_days_ago', 'last_played_days_ago', 'watched_days_ago', 'plays', 'audience_rating', 'critic_rating',
+  'runtime_minutes', 'year', 'file_size_gb',
+];
+
 function validateProfileBody(body) {
   if (!body.name || typeof body.name !== 'string') return 'name is required';
   if (body.mode && !['dry_run', 'review', 'auto'].includes(body.mode)) return 'invalid mode';
@@ -359,22 +368,43 @@ function validateProfileBody(body) {
       if (!VALID_CRITERIA_FIELDS.includes(c.field)) return `unknown criteria field: ${c.field}`;
       if (c.field !== 'never_played' && !VALID_OPS.includes(c.op)) return `unknown op: ${c.op}`;
       if (c.value === undefined || c.value === null || c.value === '') return `criteria "${c.field}" needs a value`;
+      if (NUMERIC_FIELDS.includes(c.field) && (typeof c.value === 'boolean' || !Number.isFinite(Number(c.value)) || !String(c.value).trim())) return `criteria "${c.field}" needs a number`;
     }
+  }
+  if (body.locations !== undefined) {
+    if (!Array.isArray(body.locations)) return 'locations must be an array';
+    if (!body.locations.every(p => typeof p === 'string' && /^([\\/]|[A-Za-z]:[\\/])./.test(p))) return 'locations must be absolute folder paths';
   }
   return null;
 }
+
+// Plex's library folders, for the profile editor. `riven` marks folders inside
+// Riven's library: their titles are removed through Riven and the debrid account.
+router.get('/locations', async (req, res) => {
+  try {
+    if (!plexService.isConfigured()) return res.json({ locations: [] });
+    const locations = await libraryFiles.getLocations();
+    let rivenPath = null;
+    if (rivenClient.isRivenEnabled() && rivenClient.getRivenApiKey()) {
+      rivenPath = await rivenClient.getLibraryPath().catch(() => null);
+    }
+    res.json({ locations: locations.map(l => ({ ...l, riven: !!rivenPath && `${l.path}/`.includes(`${rivenPath}/`) })) });
+  } catch (e) {
+    res.status(502).json({ error: `Could not read Plex library folders: ${e.message}` });
+  }
+});
 
 router.get('/profiles', (req, res) => {
   let lastRun = null;
   try { lastRun = JSON.parse(db.getSetting('deletion_last_run', 'null')); } catch {}
   const profiles = automation.getDeletionProfiles().map(p => ({
     ...p,
-    matchedCount: automation.getCandidates({ profileId: p.id, status: 'matched' }).length,
-    pendingReviewCount: automation.getCandidates({ profileId: p.id, status: 'pending_review' }).length,
+    matchedCount: automation.countCandidates({ profileId: p.id, status: 'matched' }),
+    pendingReviewCount: automation.countCandidates({ profileId: p.id, status: 'pending_review' }),
     lastRun: lastRun?.profiles?.[p.id] || null,
     lastRunAt: lastRun?.at || null,
   }));
-  res.json({ profiles });
+  res.json({ profiles, runHour: deletionSchedule.getRunHour(), status: deletionService.getStatus() });
 });
 
 router.post('/profiles', (req, res) => {
@@ -404,35 +434,43 @@ router.delete('/profiles/:id', (req, res) => {
 });
 
 // Evaluate now, return matches — never deletes, regardless of mode.
-router.post('/profiles/:id/preview', (req, res) => {
+router.post('/profiles/:id/preview', async (req, res) => {
   const existing = automation.getDeletionProfile(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Profile not found' });
-  const result = deletionService.previewProfile(existing);
+  const result = await deletionService.previewProfile(existing);
   if (result.error) return res.status(400).json(result);
   res.json(result);
 });
 
 // Preview an unsaved profile straight from the editor form.
-router.post('/profiles/preview', (req, res) => {
+router.post('/profiles/preview', async (req, res) => {
   const body = { name: 'preview', ...(req.body || {}) };
   const invalid = validateProfileBody(body);
   if (invalid) return res.status(400).json({ error: invalid });
-  const result = deletionService.previewProfile({
+  const result = await deletionService.previewProfile({
     mediaType: body.mediaType || 'movie',
     criteria: body.criteria || [],
     exclusions: body.exclusions || {},
+    locations: body.locations || [],
   });
   if (result.error) return res.status(400).json(result);
   res.json(result);
 });
 
-let deletionRunInFlight = false;
+router.get('/deletion-status', (req, res) => res.json(deletionService.getStatus()));
+
+router.put('/deletion-schedule', (req, res) => {
+  const hour = Number(req.body?.runHour);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return res.status(400).json({ error: 'runHour must be 0-23' });
+  deletionSchedule.setRunHour(hour);
+  res.json({ ok: true, runHour: hour });
+});
+
+// Same as the nightly run: auto profiles delete what is due.
 router.post('/run-now', (req, res) => {
-  if (deletionRunInFlight) return res.status(409).json({ error: 'Deletion run already in progress' });
-  deletionRunInFlight = true;
+  if (deletionService.getStatus().activity) return res.status(409).json({ error: 'Deletion run already in progress' });
   deletionService.runProfiles()
-    .catch(e => logger.warn(`[deletion] manual run failed: ${e.message}`))
-    .finally(() => { deletionRunInFlight = false; });
+    .catch(e => logger.warn(`[deletion] manual run failed: ${e.message}`));
   res.status(202).json({ ok: true, started: true });
 });
 
@@ -440,17 +478,19 @@ router.post('/run-now', (req, res) => {
 
 router.get('/candidates', (req, res) => {
   const { profileId, status } = req.query;
-  res.json({ candidates: automation.getCandidates({ profileId, status }) });
+  res.json({ candidates: automation.getCandidates({ profileId, status, limit: 2000 }) });
 });
 
-router.post('/candidates/approve', async (req, res) => {
+// Deleting takes seconds to minutes per batch, so it runs in the background;
+// the outcome is in GET /deletion-status (lastApproval).
+router.post('/candidates/approve', (req, res) => {
   const ids = (req.body?.ids || []).map(Number).filter(Boolean);
   if (ids.length === 0) return res.status(400).json({ error: 'ids required' });
   try {
-    const result = await deletionService.executeCandidates(ids);
-    res.json({ ok: true, ...result });
+    deletionService.approveCandidates(ids);
+    res.status(202).json({ ok: true, started: true, count: ids.length });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    res.status(e instanceof deletionService.BusyError ? 409 : 500).json({ error: e.message });
   }
 });
 

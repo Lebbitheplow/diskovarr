@@ -1352,6 +1352,24 @@ db.exec(`CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY, ran_at IN
         `);
       },
     },
+    {
+      // Deletion profiles can be limited to some of Plex's library folders
+      // (JSON array of paths, [] = all), and a failed deletion is retried a
+      // limited number of times.
+      name: 'deletion_locations_v1',
+      sql: () => {
+        try { db.exec("ALTER TABLE deletion_profiles ADD COLUMN locations_json TEXT NOT NULL DEFAULT '[]'"); } catch {}
+        try { db.exec('ALTER TABLE deletion_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0'); } catch {}
+      },
+    },
+    {
+      // 1 while a request still has to be added to its requester's watchlist
+      // once the title is available; back to 0 when that is done.
+      name: 'request_watchlist_v1',
+      sql: () => {
+        try { db.exec('ALTER TABLE discover_requests ADD COLUMN watchlist_on_available INTEGER NOT NULL DEFAULT 0'); } catch {}
+      },
+    },
   ].forEach(({ name, sql }) => {
    const already = db.prepare('SELECT 1 FROM migrations WHERE name = ?').get(name);
    if (!already) {
@@ -1525,6 +1543,13 @@ function getArchivedKeysByTmdbId(tmdbId, mediaType) {
     .all(String(tmdbId), type).map(r => String(r.rating_key));
 }
 
+// The newest archived row of a title, which can have left the library more than
+// once under different keys.
+function getNewestArchivedItem(tmdbId, type, source) {
+  return db.prepare(`SELECT * FROM library_item_archive WHERE tmdb_id = ? AND type = ? AND source = ?
+    ORDER BY archived_at DESC, rating_key DESC LIMIT 1`).get(String(tmdbId), type, source) || null;
+}
+
 // Archived keys that alias (point at) a live item.
 function getArchivedAliasKeys(liveKey) {
   return db.prepare('SELECT rating_key FROM library_item_archive WHERE alias_of = ?')
@@ -1644,7 +1669,13 @@ function getLastPlayAt(userId) {
 const stmtReplaceWatched = db.prepare(
   'INSERT OR REPLACE INTO user_watched (user_id, rating_key, synced_at, source) VALUES (?, ?, ?, ?)'
 );
-const stmtClearWatchedBySource = db.prepare('DELETE FROM user_watched WHERE user_id = ? AND source = ?');
+// A server stops listing a title once it is deleted there. That says nothing
+// about whether it was watched or rated, so rows of removed titles are kept.
+const notRemoved = (table) => `(EXISTS (SELECT 1 FROM library_items li WHERE li.rating_key = ${table}.rating_key)
+  OR NOT EXISTS (SELECT 1 FROM library_item_archive a WHERE a.rating_key = ${table}.rating_key))`;
+const stmtClearWatchedBySource = db.prepare(
+  `DELETE FROM user_watched WHERE user_id = ? AND source = ? AND ${notRemoved('user_watched')}`
+);
 
 // Clear-then-insert, scoped to one source so the Plex and Jellyfin watched syncs
 // can't wipe each other's rows for a linked (canonical) user.
@@ -1658,9 +1689,36 @@ function replaceWatchedBatch(userId, ratingKeys, source = 'plex') {
   });
 }
 
+// Includes the current key of a title that was watched, removed and added again.
+// CROSS JOIN pins the join order: this runs on most page requests, and the
+// planner otherwise starts from the whole library.
+const stmtWatchedKeys = db.prepare(`
+  SELECT rating_key FROM user_watched WHERE user_id = ?1
+  UNION
+  SELECT li.rating_key FROM user_watched uw
+    CROSS JOIN library_item_archive a ON a.rating_key = uw.rating_key
+    CROSS JOIN library_items li ON li.tmdb_id = a.tmdb_id AND li.type = a.type AND +li.source = a.source
+    WHERE uw.user_id = ?1
+  UNION
+  SELECT li.rating_key FROM user_watched uw
+    CROSS JOIN library_item_archive a ON a.rating_key = uw.rating_key
+    CROSS JOIN library_items li ON li.rating_key = a.alias_of
+    WHERE uw.user_id = ?1
+`);
 function getWatchedKeysFromDb(userId) {
-  const rows = db.prepare('SELECT rating_key FROM user_watched WHERE user_id = ?').all(String(userId));
-  return new Set(rows.map(r => r.rating_key));
+  return new Set(stmtWatchedKeys.all(String(userId)).map(r => r.rating_key));
+}
+
+// "<tmdbId>:<movie|tv>" of everything a user watched, in the library or not.
+function getWatchedTmdbKeys(userId) {
+  const rows = db.prepare(`
+    SELECT i.tmdb_id, i.type FROM user_watched uw JOIN library_items i ON i.rating_key = uw.rating_key
+      WHERE uw.user_id = ?1 AND i.tmdb_id IS NOT NULL
+    UNION
+    SELECT a.tmdb_id, a.type FROM user_watched uw JOIN library_item_archive a ON a.rating_key = uw.rating_key
+      WHERE uw.user_id = ?1 AND a.tmdb_id IS NOT NULL
+  `).all(String(userId));
+  return new Set(rows.map(r => `${r.tmdb_id}:${r.type === 'show' ? 'tv' : 'movie'}`));
 }
 
 // ── Watch history (cached Tautulli history) ─────────────────────────────────────
@@ -2385,7 +2443,7 @@ function upsertUserRatings(userId, ratings, source = 'plex') {
 // never touched.
 function replaceUserRatings(userId, ratings, source) {
   withTransaction(() => {
-    db.prepare('DELETE FROM user_ratings WHERE user_id = ? AND source = ?').run(String(userId), source);
+    db.prepare(`DELETE FROM user_ratings WHERE user_id = ? AND source = ? AND ${notRemoved('user_ratings')}`).run(String(userId), source);
     for (const { ratingKey, userRating } of ratings) {
       stmtUpsertUserRating.run(String(userId), String(ratingKey), userRating, source);
     }
@@ -2930,8 +2988,8 @@ function saveUserSettings(userId, settings = {}) {
 function addDiscoverRequestWithStatus(userId, tmdbId, mediaType, title, service, seasonsCount, status = 'approved', seasonsArray = null, posterUrl = null, extra = {}) {
   // tmdb_id is NOT NULL; TVDB-only items (YouTube shows absent from TMDB) use sentinel 0 + tvdb_id
   const result = db.prepare(`
-    INSERT INTO discover_requests (user_id, tmdb_id, media_type, title, service, seasons_count, requested_at, status, seasons_json, poster_url, tvdb_id, downloader, youtube_json, is_follow, season_gated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO discover_requests (user_id, tmdb_id, media_type, title, service, seasons_count, requested_at, status, seasons_json, poster_url, tvdb_id, downloader, youtube_json, is_follow, season_gated, watchlist_on_available)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(String(userId), Number(tmdbId) || 0, mediaType, title, service,
          (typeof seasonsCount === 'number' && seasonsCount > 0) ? seasonsCount : 1,
          Math.floor(Date.now() / 1000),
@@ -2942,7 +3000,8 @@ function addDiscoverRequestWithStatus(userId, tmdbId, mediaType, title, service,
          extra.downloader || null,
          extra.youtube ? JSON.stringify(extra.youtube) : null,
          extra.isFollow ? 1 : 0,
-         extra.seasonGated ? 1 : 0);
+         extra.seasonGated ? 1 : 0,
+         extra.watchlistOnAvailable ? 1 : 0);
   return Number(result.lastInsertRowid);
 }
 
@@ -3903,6 +3962,27 @@ function getLibraryShowsForRequest(row) {
     WHERE type = 'show' AND ((? != 0 AND tmdb_id = ?) OR (? != 0 AND tvdb_id = ?))
   `).all(Number(row.tmdb_id) || 0, String(row.tmdb_id || ''), Number(row.tvdb_id) || 0, String(row.tvdb_id || ''))
     .map(rowToItem);
+}
+
+// Every library copy (either media server) of the title a request points at.
+function getLibraryItemsForRequest(row) {
+  if (row.media_type === 'tv') return getLibraryShowsForRequest(row);
+  if (!Number(row.tmdb_id)) return [];
+  return db.prepare("SELECT * FROM library_items WHERE type = 'movie' AND tmdb_id = ?")
+    .all(String(row.tmdb_id)).map(rowToItem);
+}
+
+// Available requests (since a unix time) not yet on the requester's watchlist.
+function getRequestsAwaitingWatchlist(since) {
+  return db.prepare(`
+    SELECT * FROM discover_requests
+    WHERE watchlist_on_available = 1 AND status != 'denied' AND notified_available_at >= ?
+    ORDER BY id ASC
+  `).all(Number(since));
+}
+
+function clearRequestWatchlistFlag(id) {
+  db.prepare('UPDATE discover_requests SET watchlist_on_available = 0 WHERE id = ?').run(Number(id));
 }
 
 function getUnnotifiedFulfilledRequests() {
@@ -5031,10 +5111,10 @@ module.exports = {
   upsertJellyfinUser, seedJellyfinUser, resolveCanonicalUserId, getKnownUserById, getLinkedJellyfinRow,
   getJellyfinUsers, linkJellyfinAccount, unlinkJellyfinAccount, mergeUserData, enforceOneJellyfinLinkPerUser, setPreferredSource,
   upsertManyItems, pruneLibrarySectionItems, getLibraryItemsFromDb, getLibraryItemsBySource, getLibraryItemByKey,
-  upsertArchivedItem, archiveLibraryRows, archiveLibraryItemsByKeys, getArchivedItem, getArchivedKeysByTmdbId, getArchivedAliasKeys, rowToItem,
+  upsertArchivedItem, archiveLibraryRows, archiveLibraryItemsByKeys, getArchivedItem, getArchivedKeysByTmdbId, getNewestArchivedItem, getArchivedAliasKeys, rowToItem,
   getLibraryItemByKeyFor, withTransaction,
   updateItemDetailFields, updateLastEpisodeAdded, getItemsNeedingDetailSync,
-  replaceWatchedBatch, getWatchedKeysFromDb,
+  replaceWatchedBatch, getWatchedKeysFromDb, getWatchedTmdbKeys,
   upsertWatchHistoryBatch, queryWatchHistory, getWatchHistoryUsers, getWatchHistoryCount,
   upsertUserRatings, replaceUserRatings, getUserRatingsFromDb,
   getSyncTime, setSyncTime,
@@ -5065,7 +5145,8 @@ module.exports = {
   addSearchClick, getRecentSearchClicks, getFolloweeLoved,
   getUserRequests,
   addDiscoverRequestWithStatus, updateRequest, getRequestById,
-  setRequestSubmitError, getActiveRequestsForTitle, pruneOrphanFollowers, requestIsAvailable, getLibraryShowsForRequest,
+  setRequestSubmitError, getActiveRequestsForTitle, pruneOrphanFollowers, requestIsAvailable, getLibraryShowsForRequest, getLibraryItemsForRequest,
+  getRequestsAwaitingWatchlist, clearRequestWatchlistFlag,
   createOrBundleNotification, getUnreadNotificationCount, getNotifications,
   markNotificationsRead, markAllNotificationsRead, deleteNotification, getNotificationById, getRecentReadNotifications,
   getUserNotificationPrefs, setUserNotificationPrefs, updateOwnUserSettings,

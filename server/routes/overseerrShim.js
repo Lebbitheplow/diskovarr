@@ -208,7 +208,7 @@ function pickService(mediaType) {
 
 // Create and enqueue a request_available notification for the requester.
 // Shared with the startup / admin-sync / Plex SSE fulfillment paths.
-const { notifyRequestAvailable } = require('../services/requestFulfillment');
+const { notifyRequestAvailable, addToWatchlists } = require('../services/requestFulfillment');
 
 // ── GET /api/v1/auth/me ───────────────────────────────────────────────────────
 router.get('/auth/me', (req, res) => {
@@ -898,6 +898,7 @@ function markMediaAvailable(tmdbId, hint) {
   for (const request of requests) notifyRequestAvailable(request);
   const unstamped = requests.filter(r => !r.notified_available_at).map(r => r.id);
   if (unstamped.length) db.markRequestsNotifiedAvailable(unstamped);
+  addToWatchlists();
   if (requests.length) process.emit('diskovarr:checkFulfilled');
   _libCache.expiresAt = 0;
   return { ambiguous: false, mediaType, requests };

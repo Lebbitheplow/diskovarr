@@ -69,14 +69,40 @@ const PROVIDERS = {
   realdebrid: { list: listRealDebrid, remove: deleteRealDebrid },
 };
 
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// Both providers rate-limit per account; this stays well below either limit.
+const DELETE_GAP_MS = 150;
+
+function providerFor(account) {
+  const provider = PROVIDERS[account?.provider];
+  if (!provider) throw new Error(`Unsupported debrid provider: ${account?.provider}`);
+  return provider;
+}
+
+/** Every torrent in the account: [{ id, names }]. */
+async function listTorrents(account) {
+  return providerFor(account).list(account.apiKey);
+}
+
+/** Delete one torrent by id, retrying once after a pause (rate limits, blips). */
+async function deleteTorrent(account, id) {
+  const provider = providerFor(account);
+  await sleep(DELETE_GAP_MS);
+  try {
+    await provider.remove(account.apiKey, id);
+  } catch {
+    await sleep(DELETE_GAP_MS * 10);
+    await provider.remove(account.apiKey, id);
+  }
+}
+
 /**
  * Delete every torrent whose name exactly matches one of `names`.
  * account: { provider: 'alldebrid'|'realdebrid', apiKey }.
  * Returns { deleted, missing } — `missing` counts names with no torrent.
  */
 async function deleteTorrentsByName(account, names) {
-  const provider = PROVIDERS[account?.provider];
-  if (!provider) throw new Error(`Unsupported debrid provider: ${account?.provider}`);
+  const provider = providerFor(account);
   const wanted = new Set((names || []).filter(Boolean));
   if (wanted.size === 0) return { deleted: 0, missing: 0 };
 
@@ -93,4 +119,4 @@ async function deleteTorrentsByName(account, names) {
   return { deleted, missing: wanted.size - found.size };
 }
 
-module.exports = { deleteTorrentsByName };
+module.exports = { listTorrents, deleteTorrent, deleteTorrentsByName };
